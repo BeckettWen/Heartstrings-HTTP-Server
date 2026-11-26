@@ -5,6 +5,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <expected>
 
 class IPRateLimiter {
 public:
@@ -49,5 +50,17 @@ public:
 
     static bool is_success_status(int status_code) {
         return status_code >= 200 && status_code < 400;
+    }
+
+    std::expected<void, std::string> set_rate_limit(std::size_t& rate_limit_input){
+        try
+        {
+            rate_limit_input = requests_per_window;
+        }
+        catch(const std::exception& e)
+        {
+            return std::unexpected<std::string>(e.what());
+        }
+        return {};
     }
 };
