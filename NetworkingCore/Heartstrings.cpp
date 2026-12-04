@@ -53,6 +53,12 @@ std::expected<void, std::string> Server::File_Link(
     return implementation_->server.File_Link(std::move(route), std::move(file));
 }
 
+std::expected<int, std::string> Server::execute_script(
+    const std::filesystem::path& script,
+    ScriptShell shell) {
+    return implementation_->server.execute_script(script, shell);
+}
+
 std::expected<void, std::string> Server::start() {
     return implementation_->server.start();
 }

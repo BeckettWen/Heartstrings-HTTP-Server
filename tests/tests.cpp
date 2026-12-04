@@ -21,6 +21,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "../Subsystems/IPRateLimiter.hpp"
 #include <openssl/ssl.h>
@@ -951,6 +952,83 @@ TEST(application_handler_tests, replacing_a_route_uses_the_new_file_metadata){
         result.file->descriptor(), actual_body.data(), actual_body.size(), 0);
     ASSERT_EQ(bytes_read, static_cast<ssize_t>(expected_body.size()));
     EXPECT_EQ(actual_body, expected_body);
+}
+
+TEST(application_handler_tests, executes_only_explicitly_selected_local_scripts) {
+    const std::filesystem::path script =
+        std::filesystem::temp_directory_path() /
+        ("HeartstringsScriptPhase9-" + std::to_string(getpid()) + "-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+         " with ' quote.sh");
+    struct temporary_file_cleanup {
+        std::filesystem::path path;
+        ~temporary_file_cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } cleanup{script};
+
+    std::ofstream file(script, std::ios::binary);
+    ASSERT_TRUE(file);
+    file << "exit 7\n";
+    file.close();
+    ASSERT_TRUE(file);
+
+    ApplicationHandler handler;
+    const auto result = handler.execute_script(script, Heartstrings::ScriptShell::Bash);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    ASSERT_TRUE(WIFEXITED(*result));
+    EXPECT_EQ(WEXITSTATUS(*result), 7);
+    EXPECT_FALSE(handler.execute_script(
+        script, Heartstrings::ScriptShell::PowerShell).has_value());
+}
+
+TEST(application_handler_tests, does_not_execute_scripts_for_inbound_requests) {
+    const std::filesystem::path script =
+        std::filesystem::temp_directory_path() /
+        ("HeartstringsScriptRoutePhase9-" + std::to_string(getpid()) + "-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".sh");
+    const std::filesystem::path marker =
+        std::filesystem::temp_directory_path() /
+        ("HeartstringsScriptMarkerPhase9-" + std::to_string(getpid()) + "-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct temporary_file_cleanup {
+        std::filesystem::path script;
+        std::filesystem::path marker;
+        ~temporary_file_cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove(script, ignored);
+            std::filesystem::remove(marker, ignored);
+        }
+    } cleanup{script, marker};
+
+    std::ofstream file(script, std::ios::binary);
+    ASSERT_TRUE(file);
+    file << "touch '" << marker.string() << "'\n";
+    file.close();
+    ASSERT_TRUE(file);
+
+    ApplicationHandler handler;
+    ASSERT_TRUE(handler.File_Link("/script", script).has_value());
+    const HTTPRequest request{
+        .method = "GET",
+        .target = "/script",
+        .version = "HTTP/1.1"
+    };
+    const ApplicationResponse response = handler.handle(request);
+    EXPECT_EQ(response.response.statusCode, 200);
+    EXPECT_TRUE(response.file.has_value());
+    EXPECT_FALSE(std::filesystem::exists(marker));
+}
+
+TEST(application_handler_tests, rejects_missing_script_files) {
+    const std::filesystem::path missing =
+        std::filesystem::temp_directory_path() /
+        ("HeartstringsScriptMissingPhase9-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ApplicationHandler handler;
+    const auto result = handler.execute_script(missing, Heartstrings::ScriptShell::Bash);
+    EXPECT_FALSE(result.has_value());
 }
 
 TEST(unittests, large_static_file_is_sent_in_bounded_chunks_after_backpressure){

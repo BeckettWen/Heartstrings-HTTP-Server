@@ -59,3 +59,17 @@ auto linked = server.File_Link("/", "www/index.html");
 ```
 
 The file path is interpreted by the process's filesystem. Only explicitly registered URL paths are served.
+
+### Local script execution
+
+`ApplicationHandler::execute_script(path, shell)` and the corresponding
+`Heartstrings::Server::execute_script(path, shell)` API run a selected local
+script through `std::system`. The available shells are Bash and Zsh on POSIX
+systems and PowerShell on Windows. The method accepts a script path, not a
+command string, verifies that the path resolves to a regular file, and returns
+the raw status from `std::system`; a launch failure is returned as an error.
+
+This is a direct local API for an embedding interface. It is not invoked from
+`ApplicationHandler::handle` and is not exposed as an HTTP route. The caller
+should only offer it in response to an explicit local user action, because the
+script runs with the server process's operating-system permissions.

@@ -546,6 +546,12 @@ public:
         return application_handler_.File_Link(std::move(route), std::move(file));
     }
 
+    std::expected<int, std::string> execute_script(
+        const std::filesystem::path& script,
+        Heartstrings::ScriptShell shell) {
+        return application_handler_.execute_script(script, shell);
+    }
+
     std::expected<void, std::string> start() {
         if (started_) return std::unexpected<std::string>("Server has already been started");
         if (requested_port_ < 0 || requested_port_ > 65535) {
