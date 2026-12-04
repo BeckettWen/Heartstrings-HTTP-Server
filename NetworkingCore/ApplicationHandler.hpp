@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
@@ -19,6 +20,7 @@
 
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
+#include "ScriptExecution.hpp"
 
 #if defined(__APPLE__)
 extern "C" std::int32_t heartstrings_swift_prepare_file_response(
@@ -161,9 +163,75 @@ private:
         };
     }
 
+#if defined(_WIN32)
+    static bool is_safe_windows_path(std::string_view path) {
+        return path.find_first_of("%!&|<>^()\"\r\n") == std::string_view::npos;
+    }
+#else
+    static std::string quote_posix_path(std::string_view path) {
+        std::string quoted = "'";
+        for (const char character : path) {
+            if (character == '\'') {
+                quoted += "'\\''";
+            } else {
+                quoted += character;
+            }
+        }
+        quoted += '\'';
+        return quoted;
+    }
+#endif
+
 public:
     std::expected<void, std::string> File_Link(std::string route, std::filesystem::path file) {
         return routing_.set(std::move(route), std::move(file));
+    }
+
+    std::expected<int, std::string> execute_script(
+        const std::filesystem::path& script,
+        Heartstrings::ScriptShell shell) const {
+        if (script.empty() || script.string().find('\0') != std::string::npos) {
+            return std::unexpected<std::string>("Script path must not be empty or contain NUL");
+        }
+
+        std::error_code filesystem_error;
+        const auto resolved_script = std::filesystem::canonical(script, filesystem_error);
+        if (filesystem_error || !std::filesystem::is_regular_file(resolved_script, filesystem_error) ||
+            filesystem_error) {
+            return std::unexpected<std::string>("Script must be an existing regular file");
+        }
+
+        std::string command;
+#if defined(_WIN32)
+        if (shell != Heartstrings::ScriptShell::PowerShell) {
+            return std::unexpected<std::string>("Windows script execution requires PowerShell");
+        }
+        const std::string path = resolved_script.string();
+        if (!is_safe_windows_path(path)) {
+            return std::unexpected<std::string>("Script path contains unsupported Windows command characters");
+        }
+        command = "powershell.exe -NoProfile -NonInteractive -File \"" + path + "\"";
+#else
+        const std::string path = resolved_script.string();
+        switch (shell) {
+            case Heartstrings::ScriptShell::Bash:
+                command = "/bin/bash -- " + quote_posix_path(path);
+                break;
+            case Heartstrings::ScriptShell::Zsh:
+                command = "/bin/zsh -- " + quote_posix_path(path);
+                break;
+            case Heartstrings::ScriptShell::PowerShell:
+                return std::unexpected<std::string>("PowerShell is only supported on Windows");
+            default:
+                return std::unexpected<std::string>("Unsupported script shell");
+        }
+#endif
+
+        const int result = std::system(command.c_str());
+        if (result == -1) {
+            return std::unexpected<std::string>("Could not launch the script shell");
+        }
+        return result;
     }
 
     ApplicationResponse handle(const HTTPRequest& request) const {

@@ -4,7 +4,7 @@
 
 Heartstrings is a C++23, macOS-focused HTTP server project with a non-Apple POSIX `poll` backend. It contains a self-written HTTP request parser and response serializer, optional OpenSSL TLS, a bounded macOS task scheduler, and an Aegis-backed macOS request-storage adapter.
 
-The overall project version is defined in [`ProjectVersionInfo.h`](ProjectVersionInfo.h): **Valley River 10008 (Beta)**. `Subsystems/VersionInfo.h` describes the subsystem version separately; it is not the X-18 project version.
+The overall project version is defined in [`ProjectVersionInfo.h`](ProjectVersionInfo.h): **Valley River 1.1.3 (Beta)**. `Subsystems/VersionInfo.h` describes the subsystem version separately; it is not the X-18 project version.
 
 > **Beta notice:** Heartstrings X-18 is an experimental, macOS-focused HTTP/1.x server with optional HTTPS, explicit static-file routing, keep-alive, and request pipelining. It is suitable for evaluation and testing, but is not yet recommended for production workloads.
 

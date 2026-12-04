@@ -1468,6 +1468,12 @@ public:
         return application_handler_.File_Link(std::move(route), std::move(file));
     }
 
+    std::expected<int, std::string> execute_script(
+        const std::filesystem::path& script,
+        Heartstrings::ScriptShell shell) {
+        return application_handler_.execute_script(script, shell);
+    }
+
     template<typename Task, typename... Args>
     std::expected<request_task_handle, Aegis_ThreadPool::thread_StatusCode>
     submit_client_request_task(Task&& task, Args&&... args) {

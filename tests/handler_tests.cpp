@@ -6,6 +6,7 @@
 #include <string_view>
 #include <unistd.h>
 #include <vector>
+#include <sys/wait.h>
 
 #include "../NetworkingCore/ApplicationHandler.hpp"
 #include "../Subsystems/IPRateLimiter.hpp"
@@ -109,4 +110,54 @@ TEST(ApplicationHandler, headAndMissingFileResponsesDoNotReturnAFileBody) {
     const auto missing_result = handler.handle(missing_request);
     EXPECT_EQ(missing_result.response.statusCode, 404);
     EXPECT_FALSE(missing_result.file.has_value());
+}
+
+TEST(ApplicationHandler, executesOnlyExplicitlySelectedLocalScripts) {
+    temporary_files files;
+    const auto script = files.create(" with ' quote.sh", "exit 7\n");
+    ASSERT_FALSE(script.empty());
+
+    ApplicationHandler handler;
+    const auto result = handler.execute_script(script, Heartstrings::ScriptShell::Bash);
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(WIFEXITED(*result));
+    EXPECT_EQ(WEXITSTATUS(*result), 7);
+    EXPECT_FALSE(handler.execute_script(
+        script, Heartstrings::ScriptShell::PowerShell).has_value());
+}
+
+TEST(ApplicationHandler, doesNotExecuteScriptsForInboundRequests) {
+    temporary_files files;
+    const auto script = files.create(".sh", "");
+    ASSERT_FALSE(script.empty());
+    const auto marker = std::filesystem::temp_directory_path() /
+        ("heartstrings-handler-script-marker-" + std::to_string(getpid()) + "-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    files.paths.push_back(marker);
+    {
+        std::ofstream file(script, std::ios::binary);
+        file << "touch '" << marker.string() << "'\n";
+        ASSERT_TRUE(file);
+    }
+
+    ApplicationHandler handler;
+    ASSERT_TRUE(handler.File_Link("/script", script));
+    const HTTPRequest request{
+        .method = "GET",
+        .target = "/script",
+        .version = "HTTP/1.1"
+    };
+    const auto response = handler.handle(request);
+    EXPECT_EQ(response.response.statusCode, 200);
+    EXPECT_TRUE(response.file.has_value());
+    EXPECT_FALSE(std::filesystem::exists(marker));
+}
+
+TEST(ApplicationHandler, rejectsMissingScriptFiles) {
+    const auto missing = std::filesystem::temp_directory_path() /
+        ("heartstrings-handler-script-missing-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ApplicationHandler handler;
+    const auto result = handler.execute_script(missing, Heartstrings::ScriptShell::Bash);
+    EXPECT_FALSE(result.has_value());
 }

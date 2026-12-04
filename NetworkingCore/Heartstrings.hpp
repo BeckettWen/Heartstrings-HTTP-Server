@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+#include "ScriptExecution.hpp"
+
 namespace Heartstrings {
 
 struct TLSConfiguration {
@@ -44,6 +46,10 @@ public:
     std::expected<void, std::string> File_Link(
         std::string route,
         std::filesystem::path file);
+    // Runs a local script requested by the embedding interface; never called for HTTP requests.
+    std::expected<int, std::string> execute_script(
+        const std::filesystem::path& script,
+        ScriptShell shell);
     std::expected<void, std::string> start();
     std::expected<void, std::string> run();
     void stop() noexcept;
