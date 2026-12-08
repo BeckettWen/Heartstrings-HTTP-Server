@@ -33,6 +33,117 @@
 #include "../Subsystems/ThreadPool.hpp"
 #include "../NetworkingCore/non_blocking_native.h"
 
+TEST(post_quantum_integration, optional_module_http_and_https) {
+    const char* module = std::getenv("HEARTSTRINGS_PQ_MODULE");
+    const char* client = std::getenv("HEARTSTRINGS_PQ_CLIENT");
+    if (!module || !client) GTEST_SKIP() << "Set HEARTSTRINGS_PQ_MODULE and HEARTSTRINGS_PQ_CLIENT";
+
+    std::string directory_template = (std::filesystem::temp_directory_path() / "heartstrings-pq-XXXXXX").string();
+    std::vector<char> directory_bytes(directory_template.begin(), directory_template.end());
+    directory_bytes.push_back('\0');
+    const char* created = mkdtemp(directory_bytes.data());
+    ASSERT_NE(created, nullptr);
+    const std::filesystem::path directory(created);
+    const auto config = directory / "config";
+    const auto input = directory / "input";
+    const auto output = directory / "output";
+    struct Cleanup {
+        std::filesystem::path config, input, output, directory;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove(config, ignored);
+            std::filesystem::remove(input, ignored);
+            std::filesystem::remove(output, ignored);
+            std::filesystem::remove(directory, ignored);
+        }
+    } cleanup{config, input, output, directory};
+
+    const auto fixture_directory = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    const std::string certificate = (fixture_directory / "localhost-cert.pem").string();
+    socket_native server(0);
+    EXPECT_FALSE(server.post_quantum_configuration().has_value());
+    EXPECT_FALSE(server.enable_post_quantum("relative-module", "/secure", [](const auto& body) { return body; }));
+    EXPECT_FALSE(server.enable_post_quantum(module, "/bad%xx", [](const auto& body) { return body; }));
+    ASSERT_TRUE(server.enable_post_quantum(module, "/secure", [](const std::vector<std::uint8_t>& body) {
+        return std::vector<std::uint8_t>(body.rbegin(), body.rend());
+    }));
+    ASSERT_FALSE(server.enable_post_quantum(module, "/again", [](const auto& body) { return body; }));
+    auto configuration = server.post_quantum_configuration();
+    ASSERT_TRUE(configuration.has_value());
+    {
+        std::ofstream file(config, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(configuration->data()), configuration->size());
+        ASSERT_TRUE(file.good());
+        std::ofstream request(input, std::ios::binary);
+        request << "private payload";
+        ASSERT_TRUE(request.good());
+    }
+    ASSERT_TRUE(server.enable_tls(TLSConfiguration{
+        .port = 0,
+        .certificate_chain_file = certificate,
+        .private_key_file = (fixture_directory / "localhost-key.pem").string()
+    }));
+    ASSERT_TRUE(server.start());
+    EXPECT_FALSE(server.enable_post_quantum(module, "/late", [](const auto& body) { return body; }));
+    std::expected<void, std::string> run_result;
+    std::jthread thread([&] { run_result = server.run(); });
+    auto run_client = [&](int port, bool tls) {
+        const int in = open(input.c_str(), O_RDONLY);
+        const int out = open(output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (in < 0 || out < 0) {
+            if (in >= 0) close(in);
+            if (out >= 0) close(out);
+            return false;
+        }
+        const std::string url = std::string(tls ? "https" : "http") +
+            "://localhost:" + std::to_string(port) + "/secure";
+        const std::string config_path = config.string();
+        const pid_t pid = fork();
+        if (pid == 0) {
+            if (dup2(in, STDIN_FILENO) < 0 || dup2(out, STDOUT_FILENO) < 0) _exit(127);
+            close(in);
+            close(out);
+            if (tls) execl(client, client, config_path.c_str(), "/secure", url.c_str(), certificate.c_str(), nullptr);
+            else execl(client, client, config_path.c_str(), "/secure", url.c_str(), nullptr);
+            _exit(127);
+        }
+        close(in);
+        close(out);
+        int status = 0;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+        std::ifstream file(output, std::ios::binary);
+        const std::string received((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        return received == "daolyap etavirp";
+    };
+    const bool http_ok = run_client(server.port(), false);
+    const bool https_ok = run_client(server.https_port(), true);
+    server.stop();
+    thread.join();
+    EXPECT_TRUE(run_result.has_value());
+    EXPECT_TRUE(http_ok);
+    EXPECT_TRUE(https_ok);
+}
+
+TEST(post_quantum_integration, never_treats_plaintext_as_encrypted) {
+    const char* module = std::getenv("HEARTSTRINGS_PQ_MODULE");
+    if (!module) GTEST_SKIP() << "Set HEARTSTRINGS_PQ_MODULE";
+    std::atomic<int> calls{0};
+    ApplicationHandler handler;
+    HTTPRequest request{.method = "POST", .target = "/secure", .version = "HTTP/1.1",
+                        .headers = {{"content-type", "text/plain"}}, .body = {'h', 'i'}};
+    EXPECT_EQ(handler.handle(request).response.statusCode, 405);
+    ASSERT_TRUE(handler.enable_post_quantum(module, "/secure", [&](const auto& body) {
+        ++calls;
+        return body;
+    }));
+    EXPECT_EQ(handler.handle(request).response.statusCode, 400);
+    request.headers["content-type"] = "message/ohttp-req";
+    EXPECT_EQ(handler.handle(request).response.statusCode, 400);
+    request.method = "GET";
+    EXPECT_EQ(handler.handle(request).response.statusCode, 405);
+    EXPECT_EQ(calls.load(), 0);
+}
+
 struct TLSLoopbackOutcome {
     bool server_started = false;
     bool client_connected = false;

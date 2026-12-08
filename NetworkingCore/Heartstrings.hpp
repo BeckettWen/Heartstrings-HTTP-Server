@@ -8,6 +8,7 @@
 #include <string>
 
 #include "ScriptExecution.hpp"
+#include "PostQuantumTypes.hpp"
 
 namespace Heartstrings {
 
@@ -39,6 +40,11 @@ public:
     Server& operator=(Server&&) noexcept;
 
     std::expected<void, std::string> enable_tls(TLSConfiguration configuration);
+    // Optional encrypted POST endpoint; configure before start().
+    std::expected<void, std::string> enable_post_quantum(
+        std::filesystem::path module, std::string route, EncryptedHandler handler);
+    // Authenticate this ephemeral configuration before distributing it to clients.
+    std::expected<std::vector<std::uint8_t>, std::string> post_quantum_configuration() const;
     // Configure a positive HTTP+HTTPS connection cap before start(); default is 128.
     std::expected<void, std::string> set_maximum_connections(std::size_t maximum_connections);
     // Configure the positive lazy payload-memory budget before start(); default is 512 MiB.

@@ -282,6 +282,23 @@ private:
             return send_all(descriptor, session, response_bytes.data(), response_bytes.size());
         }
 
+        if (request.method == "POST" && application_handler_.is_post_quantum_request(request) &&
+            (memory_budget_ < 10 * 1024 * 1024 ||
+             request.body.size() > memory_budget_ - 10 * 1024 * 1024)) {
+            ip_rate_limiter_.release_reservation(ip_address);
+            httpresponse response{
+                .statusCode = 503,
+                .statusReason = "Service Unavailable",
+                .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
+                .body = "Memory budget exhausted",
+                .httpVersion = request.version
+            };
+            response.headers["Connection"] = close_after_response ? "close" : "keep-alive";
+            httpSerializer serializer;
+            if (!serializer.Serialize(response)) return false;
+            const auto bytes = serializer.ReturnSerializedResult();
+            return send_all(descriptor, session, bytes.data(), bytes.size());
+        }
         ApplicationResponse application_response = application_handler_.handle(request);
         httpresponse response = std::move(application_response.response);
         if (!IPRateLimiter::is_success_status(response.statusCode)) {
@@ -463,6 +480,14 @@ private:
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return;
                 return;
             }
+            // Some POSIX systems inherit the listener's non-blocking flag.
+            // Client threads and SSL_accept expect blocking sockets.
+            const int client_flags = fcntl(descriptor, F_GETFL, 0);
+            if (client_flags == -1 ||
+                fcntl(descriptor, F_SETFL, client_flags & ~O_NONBLOCK) == -1) {
+                close(descriptor);
+                continue;
+            }
             const std::size_t active = active_connections_.fetch_add(1);
             if (active >= maximum_connections_) {
                 active_connections_.fetch_sub(1);
@@ -516,6 +541,16 @@ public:
         }
         tls_configuration_ = std::move(configuration);
         return {};
+    }
+
+    std::expected<void, std::string> enable_post_quantum(
+        std::filesystem::path module, std::string route, Heartstrings::EncryptedHandler handler) {
+        if (started_) return std::unexpected<std::string>("Post-quantum module must be configured before start()");
+        return application_handler_.enable_post_quantum(std::move(module), std::move(route), std::move(handler));
+    }
+
+    std::expected<std::vector<std::uint8_t>, std::string> post_quantum_configuration() const {
+        return application_handler_.post_quantum_configuration();
     }
 
     std::expected<void, std::string> set_maximum_connections(std::size_t limit) {

@@ -21,6 +21,7 @@
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
 #include "ScriptExecution.hpp"
+#include "PostQuantumGateway.hpp"
 
 #if defined(__APPLE__)
 extern "C" std::int32_t heartstrings_swift_prepare_file_response(
@@ -129,6 +130,8 @@ public:
 class ApplicationHandler {
 private:
     Routing routing_;
+    mutable std::shared_mutex post_quantum_mutex_;
+    std::shared_ptr<PostQuantumGateway> post_quantum_;
 
 #if !defined(__APPLE__)
     static std::string content_type(const std::filesystem::path& file) {
@@ -183,6 +186,29 @@ private:
 #endif
 
 public:
+    std::expected<void, std::string> enable_post_quantum(
+        std::filesystem::path module, std::string route, Heartstrings::EncryptedHandler handler) {
+        auto gateway = PostQuantumGateway::create(module, std::move(route), std::move(handler));
+        if (!gateway) return std::unexpected<std::string>(gateway.error());
+        std::unique_lock lock(post_quantum_mutex_);
+        if (post_quantum_) return std::unexpected<std::string>("Post-quantum module is already enabled");
+        post_quantum_ = std::move(*gateway);
+        return {};
+    }
+
+    std::expected<std::vector<std::uint8_t>, std::string> post_quantum_configuration() const {
+        std::shared_lock lock(post_quantum_mutex_);
+        if (!post_quantum_) return std::unexpected<std::string>("Post-quantum module is not enabled");
+        return post_quantum_->configuration();
+    }
+
+    bool is_post_quantum_request(const HTTPRequest& request) const {
+        std::shared_lock lock(post_quantum_mutex_);
+        if (!post_quantum_) return false;
+        const std::size_t query = request.target.find('?');
+        return request.target.substr(0, query) == post_quantum_->route();
+    }
+
     std::expected<void, std::string> File_Link(std::string route, std::filesystem::path file) {
         return routing_.set(std::move(route), std::move(file));
     }
@@ -235,6 +261,35 @@ public:
     }
 
     ApplicationResponse handle(const HTTPRequest& request) const {
+        std::shared_ptr<PostQuantumGateway> gateway;
+        {
+            std::shared_lock lock(post_quantum_mutex_);
+            if (post_quantum_) {
+                const std::size_t query = request.target.find('?');
+                if (request.target.substr(0, query) == post_quantum_->route()) gateway = post_quantum_;
+            }
+        }
+        if (gateway) {
+            if (request.method != "POST") {
+                auto response = error_response(405, "Method Not Allowed", "Method Not Allowed");
+                response.headers["Allow"] = "POST";
+                response.suppressBody = request.method == "HEAD";
+                return ApplicationResponse{.response = std::move(response)};
+            }
+            const auto content_type = request.headers.find("content-type");
+            if (request.target != gateway->route() || content_type == request.headers.end() ||
+                string_utils::to_lower(string_utils::trim_ows(content_type->second)) != "message/ohttp-req") {
+                return ApplicationResponse{.response = error_response(400, "Bad Request", "Invalid encrypted request")};
+            }
+            auto encrypted = gateway->handle(request.body);
+            if (!encrypted) return ApplicationResponse{.response = error_response(400, "Bad Request", "Invalid encrypted request")};
+            return ApplicationResponse{.response = httpresponse{
+                .statusCode = 200,
+                .statusReason = "OK",
+                .headers = {{"Content-Type", "message/ohttp-res"}, {"Cache-Control", "no-store"}},
+                .body = std::string(encrypted->begin(), encrypted->end())
+            }};
+        }
         if (request.method != "GET" && request.method != "HEAD") {
             auto response = error_response(405, "Method Not Allowed", "Method Not Allowed");
             response.headers["Allow"] = "GET, HEAD";

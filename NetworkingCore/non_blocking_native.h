@@ -654,7 +654,18 @@ private:
             return;
         }
 
-        const auto request_charge = request_work_memory_estimate(request.body.size());
+        auto request_charge = request_work_memory_estimate(request.body.size());
+        const bool encrypted_request = request.method == "POST" &&
+            application_handler_.is_post_quantum_request(request);
+        // Account for bounded Rust/BHTTP scratch buffers while the callback runs.
+        constexpr std::size_t encrypted_scratch_charge = 8 * 1024 * 1024;
+        if (request_charge && encrypted_request) {
+            if (*request_charge > std::numeric_limits<std::size_t>::max() - encrypted_scratch_charge) {
+                request_charge = std::nullopt;
+            } else {
+                *request_charge += encrypted_scratch_charge;
+            }
+        }
         if (!request_charge || !connection->memory_lease.try_reserve(*request_charge)) {
             ip_rate_limiter_.release_reservation(connection->ip_address);
             enqueue_immediate_response(connection,
@@ -680,14 +691,15 @@ private:
         connection->response_version = request.version;
 
         auto submission = request_task_pool_.Insert_Into_thread_pool(
-            [this, connection, request = std::move(request),
+            [this, connection, request = std::move(request), encrypted_request,
              request_memory_charge = *request_charge]() mutable {
                 httpresponse response;
                 std::optional<StreamedFileBody> response_file;
                 std::size_t response_memory_charge = 0;
                 bool force_close_after_response = false;
                 try {
-                    const std::size_t estimated_response_charge = response_memory_estimate();
+                    const std::size_t estimated_response_charge = response_memory_estimate() +
+                        (encrypted_request ? 2 * 1024 * 1024 : 0);
                     if (!connection->memory_lease.try_reserve(estimated_response_charge)) {
                         force_close_after_response = true;
                         response = httpresponse{
@@ -1447,6 +1459,16 @@ public:
         }
         maximum_connections_ = maximum_connections;
         return {};
+    }
+
+    std::expected<void, std::string> enable_post_quantum(
+        std::filesystem::path module, std::string route, Heartstrings::EncryptedHandler handler) {
+        if (started_) return std::unexpected<std::string>("Post-quantum module must be configured before start()");
+        return application_handler_.enable_post_quantum(std::move(module), std::move(route), std::move(handler));
+    }
+
+    std::expected<std::vector<std::uint8_t>, std::string> post_quantum_configuration() const {
+        return application_handler_.post_quantum_configuration();
     }
 
     std::expected<void, std::string> set_memory_budget(std::size_t bytes) {
