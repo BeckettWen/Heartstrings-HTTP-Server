@@ -53,6 +53,11 @@ On macOS, each client connection owns its own StateMachine. It moves from `Readi
 
 To enable HTTPS, call `enable_tls(TLSConfiguration)` before `start()`, supplying a PEM certificate chain and matching private key. Client-certificate verification is optional and can be required with a CA file. HTTP and HTTPS use separate ports; both listeners share the event loop and request pipeline.
 
+An experimental, optional post-quantum encrypted POST endpoint is available
+through `enable_post_quantum`. It requires a separately built Rust module and a
+compatible client; see [PostQuantum/README.md](PostQuantum/README.md). Existing
+routes remain unchanged when it is not enabled.
+
 The macOS shared task pool allows at most three active tasks; the non-Apple POSIX backend handles clients on dedicated threads. The parser limits request bodies to 16 MiB, headers to 64 KiB and 100 fields. Routes use exact URL-path matches; query strings do not affect the match. This is a simple static-file handler, not a dynamic application framework.
 
 This project currently has test executables rather than a standalone server executable. To embed the server, include `NetworkingCore/Heartstrings.hpp` and use:

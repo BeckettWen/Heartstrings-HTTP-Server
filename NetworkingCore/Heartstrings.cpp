@@ -39,6 +39,15 @@ std::expected<void, std::string> Server::enable_tls(TLSConfiguration configurati
     return implementation_->server.enable_tls(std::move(internal_configuration));
 }
 
+std::expected<void, std::string> Server::enable_post_quantum(
+    std::filesystem::path module, std::string route, EncryptedHandler handler) {
+    return implementation_->server.enable_post_quantum(std::move(module), std::move(route), std::move(handler));
+}
+
+std::expected<std::vector<std::uint8_t>, std::string> Server::post_quantum_configuration() const {
+    return implementation_->server.post_quantum_configuration();
+}
+
 std::expected<void, std::string> Server::set_maximum_connections(std::size_t maximum_connections) {
     return implementation_->server.set_maximum_connections(maximum_connections);
 }

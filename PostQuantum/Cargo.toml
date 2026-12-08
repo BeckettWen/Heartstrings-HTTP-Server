@@ -1,0 +1,14 @@
+[package]
+name = "heartstrings-post-quantum"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# This revision fixes trace logging of derived keys and enforces advertised
+# suites. Keep it pinned until a published release contains those fixes.
+ohttp = { git = "https://github.com/martinthomson/ohttp", rev = "fb87627243a1a2bbc78a24017ecd640ead77d315", default-features = false, features = ["client", "server", "rust-hpke"] }
+bhttp = { git = "https://github.com/martinthomson/ohttp", rev = "fb87627243a1a2bbc78a24017ecd640ead77d315" }
