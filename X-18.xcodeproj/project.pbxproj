@@ -9,6 +9,11 @@
 /* Begin PBXBuildFile section */
 		2E69AED0307D0480001A6176 /* tests.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 2EC945FF307C884A00C0D7A3 /* tests.cpp */; };
 		2E69AED0307D0480001A6177 /* PlatformFileHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18C10001000000000000009 /* PlatformFileHandler.swift */; };
+		B10000000000000000000001 /* Heartstrings.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A18C10001000000000000006 /* Heartstrings.cpp */; };
+		B10000000000000000000002 /* PlatformFileHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A18C10001000000000000009 /* PlatformFileHandler.swift */; };
+		B10000000000000000000003 /* Heartstrings.hpp in Headers */ = {isa = PBXBuildFile; fileRef = A18C10001000000000000007 /* Heartstrings.hpp */; settings = {ATTRIBUTES = (Public, ); }; };
+		B10000000000000000000004 /* PostQuantumTypes.hpp in Headers */ = {isa = PBXBuildFile; fileRef = B10000000000000000000010 /* PostQuantumTypes.hpp */; settings = {ATTRIBUTES = (Public, ); }; };
+		B10000000000000000000005 /* ScriptExecution.hpp in Headers */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* ScriptExecution.hpp */; settings = {ATTRIBUTES = (Public, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -45,10 +50,18 @@
 		A18C10001000000000000008 /* API_xcode_library.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = API_xcode_library.md; sourceTree = "<group>"; };
 		A18C10001000000000000009 /* PlatformFileHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformFileHandler.swift; sourceTree = "<group>"; };
 		A18C10001000000000000010 /* PortableServer.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = PortableServer.hpp; sourceTree = "<group>"; };
+		B10000000000000000000010 /* PostQuantumTypes.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = PostQuantumTypes.hpp; sourceTree = "<group>"; };
+		B10000000000000000000011 /* ScriptExecution.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = ScriptExecution.hpp; sourceTree = "<group>"; };
+		B10000000000000000000012 /* Heartstrings.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Heartstrings.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		2EC94602307C887500C0D7A3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
+		B10000000000000000000020 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			files = (
 			);
@@ -78,6 +91,7 @@
 			isa = PBXGroup;
 			children = (
 				2EC94605307C887500C0D7A3 /* test */,
+				B10000000000000000000012 /* Heartstrings.framework */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -100,6 +114,8 @@
 				A18C10001000000000000007 /* Heartstrings.hpp */,
 				A18C10001000000000000009 /* PlatformFileHandler.swift */,
 				A18C10001000000000000010 /* PortableServer.hpp */,
+				B10000000000000000000010 /* PostQuantumTypes.hpp */,
+				B10000000000000000000011 /* ScriptExecution.hpp */,
 			);
 			path = NetworkingCore;
 			sourceTree = "<group>";
@@ -126,6 +142,17 @@
 		};
 /* End PBXGroup section */
 
+/* Begin PBXHeadersBuildPhase section */
+		B10000000000000000000021 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			files = (
+				B10000000000000000000003 /* Heartstrings.hpp in Headers */,
+				B10000000000000000000004 /* PostQuantumTypes.hpp in Headers */,
+				B10000000000000000000005 /* ScriptExecution.hpp in Headers */,
+			);
+		};
+/* End PBXHeadersBuildPhase section */
+
 /* Begin PBXNativeTarget section */
 		2EC94604307C887500C0D7A3 /* test */ = {
 			isa = PBXNativeTarget;
@@ -142,6 +169,21 @@
 			productReference = 2EC94605307C887500C0D7A3 /* test */;
 			productType = "com.apple.product-type.tool";
 		};
+		B10000000000000000000030 /* Heartstrings */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B10000000000000000000040 /* Build configuration list for PBXNativeTarget "Heartstrings" */;
+			buildPhases = (
+				B10000000000000000000021 /* Headers */,
+				B10000000000000000000022 /* Sources */,
+				B10000000000000000000020 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			name = Heartstrings;
+			productName = Heartstrings;
+			productReference = B10000000000000000000012 /* Heartstrings.framework */;
+			productType = "com.apple.product-type.framework";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -152,6 +194,9 @@
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
 					2EC94604307C887500C0D7A3 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					B10000000000000000000030 = {
 						CreatedOnToolsVersion = 27.0;
 					};
 				};
@@ -171,6 +216,7 @@
 			projectRoot = "";
 			targets = (
 				2EC94604307C887500C0D7A3 /* test */,
+				B10000000000000000000030 /* Heartstrings */,
 			);
 		};
 /* End PBXProject section */
@@ -181,6 +227,13 @@
 			files = (
 				2E69AED0307D0480001A6176 /* tests.cpp in Sources */,
 				2E69AED0307D0480001A6177 /* PlatformFileHandler.swift in Sources */,
+			);
+		};
+		B10000000000000000000022 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+				B10000000000000000000001 /* Heartstrings.cpp in Sources */,
+				B10000000000000000000002 /* PlatformFileHandler.swift in Sources */,
 			);
 		};
 /* End PBXSourcesBuildPhase section */
@@ -355,6 +408,58 @@
 			};
 			name = Release;
 		};
+		B10000000000000000000041 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "c++23";
+				CODE_SIGN_STYLE = Automatic;
+				DEFINES_MODULE = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)",
+					"/opt/homebrew/opt/openssl@3/include",
+				);
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LIBRARY_SEARCH_PATHS = "/opt/homebrew/opt/openssl@3/lib";
+				OTHER_LDFLAGS = (
+					"-lssl",
+					"-lcrypto",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.heartstrings.Heartstrings;
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SKIP_INSTALL = NO;
+			};
+			name = Debug;
+		};
+		B10000000000000000000042 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_CXX_LANGUAGE_STANDARD = "c++23";
+				CODE_SIGN_STYLE = Automatic;
+				DEFINES_MODULE = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				HEADER_SEARCH_PATHS = (
+					"$(SRCROOT)",
+					"/opt/homebrew/opt/openssl@3/include",
+				);
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				LIBRARY_SEARCH_PATHS = "/opt/homebrew/opt/openssl@3/lib";
+				OTHER_LDFLAGS = (
+					"-lssl",
+					"-lcrypto",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.heartstrings.Heartstrings;
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SKIP_INSTALL = NO;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -372,6 +477,15 @@
 				2EC9460A307C887500C0D7A3 /* Debug configuration for PBXNativeTarget "test" */,
 				2EC9460B307C887500C0D7A3 /* Release configuration for PBXNativeTarget "test" */,
 			);
+			defaultConfigurationName = Release;
+		};
+		B10000000000000000000040 /* Build configuration list for PBXNativeTarget "Heartstrings" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B10000000000000000000041 /* Debug */,
+				B10000000000000000000042 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
