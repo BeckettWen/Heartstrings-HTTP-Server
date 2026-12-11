@@ -16,6 +16,17 @@
 
 // The module is loaded only when explicitly enabled. Loading a shared library
 // executes its code; the embedding application must trust the supplied path.
+#ifdef HEARTSTRINGS_PQ_STATIC
+extern "C" {
+std::uint32_t heartstrings_pq_abi_version();
+void* heartstrings_pq_new();
+void heartstrings_pq_free(void*);
+void heartstrings_pq_buffer_free(std::uint8_t*, std::size_t);
+bool heartstrings_pq_configuration(void*, void*);
+int heartstrings_pq_handle(void*, const char*, const std::uint8_t*, std::size_t, void*, void*, void*);
+}
+#endif
+
 class PostQuantumGateway {
     struct Buffer {
         std::uint8_t* data;
@@ -67,7 +78,11 @@ public:
     static std::expected<std::shared_ptr<PostQuantumGateway>, std::string> create(
         const std::filesystem::path& module, std::string route,
         Heartstrings::EncryptedHandler handler) {
+#ifndef HEARTSTRINGS_PQ_STATIC
         if (!module.is_absolute()) return std::unexpected<std::string>("Post-quantum module path must be absolute");
+#else
+        (void)module;
+#endif
         if (route.empty() || route.front() != '/' || route.size() > 4096 ||
             route.find_first_of("?#") != std::string::npos || !handler) {
             return std::unexpected<std::string>("Invalid encrypted route or handler");
@@ -82,6 +97,14 @@ public:
             }
         }
         auto result = std::shared_ptr<PostQuantumGateway>(new PostQuantumGateway);
+#ifdef HEARTSTRINGS_PQ_STATIC
+        auto version = &heartstrings_pq_abi_version;
+        auto create = &heartstrings_pq_new;
+        result->free_ = &heartstrings_pq_free;
+        result->buffer_free_ = reinterpret_cast<BufferFree>(&heartstrings_pq_buffer_free);
+        result->configuration_ = reinterpret_cast<Configuration>(&heartstrings_pq_configuration);
+        result->handle_ = reinterpret_cast<Handle>(&heartstrings_pq_handle);
+#else
         result->library_ = dlopen(module.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!result->library_) {
             const char* error = dlerror();
@@ -94,6 +117,7 @@ public:
         result->buffer_free_ = reinterpret_cast<BufferFree>(dlsym(result->library_, "heartstrings_pq_buffer_free"));
         result->configuration_ = reinterpret_cast<Configuration>(dlsym(result->library_, "heartstrings_pq_configuration"));
         result->handle_ = reinterpret_cast<Handle>(dlsym(result->library_, "heartstrings_pq_handle"));
+#endif
         if (!version || version() != 1 || !create || !result->free_ || !result->buffer_free_ ||
             !result->configuration_ || !result->handle_) {
             return std::unexpected<std::string>("Invalid post-quantum module");

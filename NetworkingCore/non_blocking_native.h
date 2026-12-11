@@ -315,6 +315,11 @@ private:
         }
 
         SSL_CTX_set_mode(context, SSL_MODE_ENABLE_PARTIAL_WRITE);
+        // Prefer hybrid post-quantum key exchange (OpenSSL 3.5+) with classical fallbacks.
+        if (SSL_CTX_set1_groups_list(context, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
+            ERR_clear_error();
+            SSL_CTX_set1_groups_list(context, "X25519:P-256:P-384");
+        }
         return context;
     }
 

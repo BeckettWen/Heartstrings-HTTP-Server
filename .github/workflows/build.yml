@@ -1,0 +1,81 @@
+name: Build Heartstrings Server
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libssl-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build OHTTP PostQuantum library
+        run: cargo build --release --locked --manifest-path PostQuantum/Cargo.toml --lib --example client
+
+      - name: Configure and build heartstrings_server_release
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --target heartstrings heartstrings_server_release
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: heartstrings-linux-x64
+          path: |
+            build/heartstrings_server_release
+            PostQuantum/target/release/libheartstrings_post_quantum.so
+            PostQuantum/target/release/examples/client
+
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 (POSIX environment for PortableServer)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: >-
+            cmake
+            gcc
+            make
+            openssl-devel
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build OHTTP PostQuantum library
+        shell: pwsh
+        run: cargo build --release --locked --manifest-path PostQuantum/Cargo.toml --lib --example client
+
+      - name: Configure and build heartstrings_server_release
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --target heartstrings heartstrings_server_release
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: heartstrings-windows-x64
+          path: |
+            build/heartstrings_server_release.exe
+            PostQuantum/target/release/heartstrings_post_quantum.dll
+            PostQuantum/target/release/examples/client.exe
