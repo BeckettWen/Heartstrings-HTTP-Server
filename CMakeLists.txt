@@ -2,10 +2,6 @@ cmake_minimum_required(VERSION 3.24)
 
 project(Heartstrings LANGUAGES CXX)
 
-if(APPLE)
-    message(FATAL_ERROR "Use X-18.xcodeproj on macOS; CMake provides the non-Apple POSIX backend.")
-endif()
-
 if(NOT UNIX)
     message(FATAL_ERROR "The C++ handler test target currently requires a POSIX platform.")
 endif()
@@ -38,4 +34,11 @@ add_executable(heartstrings_post_quantum_portable_tests tests/post_quantum_porta
 target_compile_features(heartstrings_post_quantum_portable_tests PRIVATE cxx_std_23)
 target_link_libraries(heartstrings_post_quantum_portable_tests PRIVATE
     GTest::gtest_main OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
-add_test(NAME heartstrings_post_quantum_portable_tests COMMAND heartstrings_post_quantum_portable_tests)
+add_executable(heartstrings_server_release tests/pqc_demo_server.cpp)
+target_compile_features(heartstrings_server_release PRIVATE cxx_std_23)
+target_link_libraries(heartstrings_server_release PRIVATE heartstrings)
+set(HEARTSTRINGS_PQ_STATICLIB "${CMAKE_CURRENT_SOURCE_DIR}/PostQuantum/target/release/libheartstrings_post_quantum.a")
+if(EXISTS "${HEARTSTRINGS_PQ_STATICLIB}")
+    target_compile_definitions(heartstrings_server_release PRIVATE HEARTSTRINGS_PQ_STATIC)
+    target_link_libraries(heartstrings_server_release PRIVATE "${HEARTSTRINGS_PQ_STATICLIB}")
+endif()

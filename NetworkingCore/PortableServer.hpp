@@ -124,6 +124,7 @@ private:
             SSL_CTX_use_PrivateKey_file(
                 context, configuration.private_key_file.c_str(), SSL_FILETYPE_PEM) != 1 ||
             SSL_CTX_check_private_key(context) != 1) {
+            ERR_print_errors_fp(stderr);
             SSL_CTX_free(context);
             return std::unexpected<std::string>("Could not load TLS certificate and private key");
         }
@@ -135,6 +136,11 @@ private:
             }
             SSL_CTX_set_verify(
                 context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+        }
+        // Prefer hybrid post-quantum key exchange (OpenSSL 3.5+) with classical fallbacks.
+        if (SSL_CTX_set1_groups_list(context, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
+            ERR_clear_error();
+            SSL_CTX_set1_groups_list(context, "X25519:P-256:P-384");
         }
         return context;
     }

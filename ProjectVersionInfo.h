@@ -6,5 +6,5 @@
 struct ProjectVersionInfo {
     std::string version = "Valley River";
     std::string minor_version = "1.4";
-    std::string channel = "Beta";
+    std::string channel = "Release";
 };
