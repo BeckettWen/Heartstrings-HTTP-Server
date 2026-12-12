@@ -2,65 +2,116 @@
 
 **Sequential code:** X-18
 
-Heartstrings is a C++23, macOS-focused HTTP server project with a non-Apple POSIX `poll` backend. It contains a self-written HTTP request parser and response serializer, optional OpenSSL TLS, a bounded macOS task scheduler, and an Aegis-backed macOS request-storage adapter.
+Heartstrings is a C++23 HTTP/HTTPS server with a native macOS `kqueue` backend and a portable POSIX `poll` backend. It includes a self-written HTTP/1.x request parser and response serializer, a custom non-JSON config parser, host/subdomain and URL path routing, optional OpenSSL TLS with toggleable hybrid post-quantum key exchange (`X25519MLKEM768`), an optional Rust OHTTP post-quantum module, a bounded macOS task scheduler, and an Aegis-backed macOS request-storage adapter.
 
-The overall project version is defined in [`ProjectVersionInfo.h`](ProjectVersionInfo.h): **Valley River 1.1.3 (Beta)**. `Subsystems/VersionInfo.h` describes the subsystem version separately; it is not the X-18 project version.
-
-> **Beta notice:** Heartstrings X-18 is an experimental, macOS-focused HTTP/1.x server with optional HTTPS, explicit static-file routing, keep-alive, and request pipelining. It is suitable for evaluation and testing, but is not yet recommended for production workloads.
+The overall project version is defined in [`ProjectVersionInfo.h`](ProjectVersionInfo.h): **Solstice 1.5 (Release)**. `Subsystems/VersionInfo.h` describes the subsystem version separately (**Selenium 10286 (Release)**); it is not the X-18 project version.
 
 ## Project layout
 
 ```text
 Http_Handling/
-  HttpParser.hpp          HTTP request parser
-  HttpSerializer.h        HTTP response serializer
+  HttpParser.hpp              HTTP/1.x request parser
+  HttpSerializer.h            HTTP/1.x response serializer
 NetworkingCore/
-  non_blocking_native.h   macOS HTTP/HTTPS server and Aegis request storage
-  PortableServer.hpp     non-Apple POSIX HTTP/HTTPS server using poll
-  ApplicationHandler.hpp exact file routing and request handler
-  PlatformFileHandler.swift macOS file-open and response-metadata implementation
-  Heartstrings.hpp        compiled, dependency-hiding server API
-  Heartstrings.cpp        implementation of the compiled API
+  non_blocking_native.h       macOS HTTP/HTTPS server (kqueue) and Aegis request storage
+  PortableServer.hpp          Portable POSIX HTTP/HTTPS server (poll)
+  ApplicationHandler.hpp      Host, URL path, and directory-prefix router & handler
+  ConfigParser.hpp            Custom Option A config file parser (no JSON dependency)
+  ServerMain.cpp              Standalone config-driven server executable (heartstrings_server_release)
+  PlatformFileHandler.swift   macOS file-open and response-metadata implementation
+  Heartstrings.hpp            Compiled, dependency-hiding C++ server API
+  Heartstrings.cpp            Implementation of the compiled API
+PostQuantum/
+  Cargo.toml                  Optional Rust OHTTP post-quantum library (X-Wing: ML-KEM-768 + X25519)
 Subsystems/
-  Aegis.hpp               Aegis memory manager
-  StateMachine.hpp        State-machine subsystem
-  ThreadPool.hpp          Queued task scheduler (three concurrent tasks)
-  VersionInfo.h           Subsystem version information
+  Aegis.hpp                   Aegis memory manager
+  IPRateLimiter.hpp           Per-IP fixed-window rate limiter
+  StateMachine.hpp            Connection state-machine subsystem
+  ThreadPool.hpp              Queued task scheduler (three concurrent tasks)
+  VersionInfo.h               Subsystem version information
 tests/
-  tests.cpp               GoogleTest tests, including a loopback server test
-  fixtures/               Test-only self-signed TLS certificate and key
-API_httpparser.md         HTTP parser API reference
-API_httpserializer.md     HTTP serializer API reference
-API_tls.md                TLS configuration and behavior
-API_applicationhandler.md File routing and handler API
-API_xcode_library.md     Xcode XCFramework consumption guide
-ProjectVersionInfo.h      X-18 project version information
+  config_parser_tests.cpp     Config parser and host/path routing unit tests
+  general_server_tests.cpp    End-to-end test for heartstrings_server_release + sibling config
+  handler_tests.cpp           Application handler and rate-limiter tests
+  portable_server_tests.cpp   Portable POSIX server tests
+  post_quantum_portable_tests.cpp  OHTTP post-quantum tests
+  tests.cpp                   Xcode / macOS GoogleTest suite
+  fixtures/                   TLS test certificates and general server config/www fixtures
+CONFIG_GUIDE.md               Config file user guide and directive reference
+USAGE.md                      Build, TLS cert setup, and run instructions
+API_httpparser.md             HTTP parser API reference
+API_httpserializer.md         HTTP serializer API reference
+API_tls.md                    TLS configuration and behavior
+API_applicationhandler.md     File routing and handler API
+API_xcode_library.md          Xcode XCFramework consumption guide
+ProjectVersionInfo.h          X-18 project version information
 ```
 
-## Current HTTP server behavior
+## Quick start (standalone server)
 
-`socket_native` in `NetworkingCore/non_blocking_native.h` provides a non-blocking IPv4 TCP server using `kqueue`. Plain HTTP remains the standard/default feature. HTTPS is enabled as an optional second listener on a separate port:
+Build the standalone `heartstrings_server_release` executable with CMake (C++23 + OpenSSL 3):
 
-1. `start()` creates, binds, and listens on the configured port. Port `0` asks the OS to choose a free port; retrieve it with `port()`.
-2. `run()` blocks in the event loop, accepts clients, and accumulates request bytes across partial reads.
-3. Parsed requests are handled by the file router. Register files with `File_Link(route, file)`. The routing table stores each route's file path and expected filename, not file contents. On macOS, Swift performs file inspection and content-type selection; on other POSIX systems, the C++23 `PortableServer` backend uses `poll`.
-4. `GET` streams the linked file in bounded 64 KiB chunks with a `Content-Length`; the whole file is not loaded into memory. `HEAD` serves its headers without a body. Unknown routes/files return `404`; unsupported methods return `405`.
-5. HTTP/1.1 connections remain alive unless a request says `Connection: close`. HTTP/1.0 connections close by default and remain open only with `Connection: keep-alive`. Pipelined requests are processed and answered in order.
-6. At most 128 client connections are tracked by default across HTTP and HTTPS. Configure another positive limit before `start()` with `set_maximum_connections(limit)`; excess accepted sockets are immediately closed. Idle keep-alive connections close after 30 seconds. Incomplete requests receive `408 Request Timeout` after the configured absolute read deadline. Call `stop()` from another thread to ask the event loop to exit.
-7. The default memory budget is 512 MiB. On macOS, it uses the lazy 80/20 age-weighted allocator described in the API docs. The non-Apple POSIX backend applies the configured limit to per-connection request buffering; it does not yet reproduce the macOS Aegis peak-accounting policy.
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3
+cmake --build build --config Release --target heartstrings heartstrings_server_release
+```
 
-On macOS, each client connection owns its own StateMachine. It moves from `ReadingHeaders` to `KeepAlive` while a request is handled, returns to `ReadingHeaders` after a persistent response, and enters `Closing` when the connection should end.
+The build places `heartstrings.conf` and sample `www/` files directly next to the executable:
 
-To enable HTTPS, call `enable_tls(TLSConfiguration)` before `start()`, supplying a PEM certificate chain and matching private key. Client-certificate verification is optional and can be required with a CA file. HTTP and HTTPS use separate ports; both listeners share the event loop and request pipeline.
+```text
+build/
+├── heartstrings_server_release
+├── heartstrings.conf
+└── www/
+    ├── index.html
+    ├── about.html
+    ├── blog.html
+    ├── guide.html
+    └── static/
+```
 
-An experimental, optional post-quantum encrypted POST endpoint is available
-through `enable_post_quantum`. It requires a separately built Rust module and a
-compatible client; see [PostQuantum/README.md](PostQuantum/README.md). Existing
-routes remain unchanged when it is not enabled.
+Run the server directly — it automatically loads `heartstrings.conf` from its own folder and strictly serves only the rules defined in that config:
 
-The macOS shared task pool allows at most three active tasks; the non-Apple POSIX backend handles clients on dedicated threads. The parser limits request bodies to 16 MiB, headers to 64 KiB and 100 fields. Routes use exact URL-path matches; query strings do not affect the match. This is a simple static-file handler, not a dynamic application framework.
+```sh
+./build/heartstrings_server_release
+# or specify a custom config path:
+./build/heartstrings_server_release /path/to/server.conf
+```
 
-This project currently has test executables rather than a standalone server executable. To embed the server, include `NetworkingCore/Heartstrings.hpp` and use:
+Example `heartstrings.conf` (see [CONFIG_GUIDE.md](CONFIG_GUIDE.md) for all options):
+
+```text
+config main
+:: protocol=https
+:: post_quantum=on
+:: port=35894
+:: domain=localhost
+:: tls_cert="certs/cert.pem"
+:: tls_key="certs/key.pem"
+:: rules(
+    "@"          => "www/index.html",
+    "/about"     => "www/about.html",
+    "/static/*"  => "www/static",
+    "blog"       => "www/blog.html",
+    "docs/guide" => "www/guide.html"
+)
+:: econfig
+```
+
+## Server capabilities
+
+1. **Config-driven multi-instance execution:** One `heartstrings.conf` file can define one or more `config <name> ... :: econfig` blocks, each with its own port, `protocol=http|https`, `post_quantum=on|off`, TLS certificates, connection/memory limits, and routing rules.
+2. **Host, URL path, and directory routing:** Supports root domain (`"@"`), subdomains (`"blog"`), exact URL paths (`"/about"`, with trailing-slash normalization), and directory prefix rules (`"/static/*"`, `"blog/assets/*"`) with canonical path-traversal protection. Unlisted hosts and paths return `404 Not Found`.
+3. **Bounded streaming & HTTP/1.x framing:** `GET` streams linked files in 64 KiB chunks with `Content-Length`; `HEAD` returns headers without a body; unsupported methods return `405`. Keep-alive and pipelined requests are handled in order.
+4. **TLS & Post-Quantum encryption:**
+   - **Classical TLS** (`protocol=https`, `post_quantum=off`): `X25519:P-256:P-384`.
+   - **Hybrid Post-Quantum TLS** (`protocol=https`, `post_quantum=on`): prefers `X25519MLKEM768` (OpenSSL 3.5+) with classical fallbacks.
+   - **Optional OHTTP Post-Quantum endpoint** (`pq_module`): application-layer X-Wing (`ML-KEM-768 + X25519`) encryption on `pq_route` (default `/secure`); see [PostQuantum/README.md](PostQuantum/README.md).
+5. **Resource limits & timeouts:** Default cap of 128 concurrent connections (`set_maximum_connections`), 512 MiB payload memory budget (`set_memory_budget`), 30-second idle keep-alive timeout, and absolute request-read deadlines (`408 Request Timeout`). Parser limits: 16 MiB body, 64 KiB headers, 100 header fields.
+
+## Embedding the C++ library
+
+Include `NetworkingCore/Heartstrings.hpp` and link against `heartstrings`:
 
 ```cpp
 Heartstrings::Server server(8080);
@@ -68,10 +119,13 @@ if (auto limited = server.set_maximum_connections(64); !limited) {
     // Handle limited.error(). Configure before start().
 }
 if (auto budget = server.set_memory_budget(256 * 1024 * 1024); !budget) {
-    // Handle budget.error(). This example sets a 256 MiB managed payload budget.
+    // Handle budget.error().
 }
-if (auto linked = server.File_Link("/", "www/index.html"); !linked) {
+if (auto linked = server.File_Link("localhost", "/", "www/index.html"); !linked) {
     // Handle linked.error().
+}
+if (auto dir = server.Directory_Link("localhost", "/static", "www/static"); !dir) {
+    // Handle dir.error().
 }
 if (auto started = server.start(); !started) {
     // Handle started.error().
@@ -83,11 +137,21 @@ if (auto result = server.run(); !result) {
 }
 ```
 
-For use as a prebuilt Xcode library without a separate OpenSSL installation, see the [XCFramework guide](API_xcode_library.md). The current binary in the sibling `X-18 Production` folder supports Apple Silicon only and requires macOS 26.0 or later; the source-level server API above remains available for direct builds.
+For prebuilt Xcode consumption without a separate OpenSSL installation, see the [XCFramework guide](API_xcode_library.md).
 
 ## Build and run tests
 
-Requirements: macOS, Xcode with C++23 support, OpenSSL 3, and GoogleTest installed at the include/library paths currently configured in `X-18.xcodeproj/project.pbxproj`. The TLS fixtures in `tests/fixtures/` are test-only.
+### CMake (macOS / Linux / POSIX)
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@3
+cmake --build build --config Release --target heartstrings heartstrings_server_release heartstrings_config_parser_tests heartstrings_general_server_tests
+
+./build/heartstrings_config_parser_tests
+./build/heartstrings_general_server_tests
+```
+
+### Xcode (macOS native suite)
 
 ```sh
 xcodebuild \
@@ -101,20 +165,13 @@ xcodebuild \
 /tmp/X-18-DerivedData/Build/Products/Debug/test
 ```
 
-The tests cover parser validation and chunk framing, file routing and multi-chunk file streaming, keep-alive and pipelined request ordering, slow-request deadlines over HTTP and HTTPS, optional and required client-certificate behavior, connection limits, 80/20 age-weighted memory allocation, the three-task queue limit, and an Aegis storage/parser round trip.
+## Documentation & API references
 
-On non-Apple POSIX systems, CMake builds the C++ server and its handler/server regression tests. This backend requires OpenSSL 3 and GoogleTest:
-
-```sh
-cmake -S . -B build
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-## API references
-
+- [Configuration User Guide](CONFIG_GUIDE.md)
+- [Build & TLS Usage Guide](USAGE.md)
 - [HTTP parser API](API_httpparser.md)
 - [HTTP serializer API](API_httpserializer.md)
 - [TLS API and configuration](API_tls.md)
 - [Application handler and routing API](API_applicationhandler.md)
 - [Xcode library API and XCFramework](API_xcode_library.md)
+- [Post-Quantum OHTTP module](PostQuantum/README.md)
