@@ -85,12 +85,148 @@ public:
     };
 
 private:
+    struct DirectoryEntry {
+        std::string prefix;
+        std::filesystem::path root_directory;
+    };
+
     mutable std::shared_mutex mutex_;
     std::unordered_map<std::string, FileEntry> routes_;
+    std::unordered_map<std::string, std::unordered_map<std::string, FileEntry>> host_routes_;
+    std::vector<DirectoryEntry> dir_routes_;
+    std::unordered_map<std::string, std::vector<DirectoryEntry>> host_dir_routes_;
 
     static std::string route_path(std::string_view request_target) {
         const std::size_t query_position = request_target.find('?');
         return std::string(request_target.substr(0, query_position));
+    }
+
+    static std::string normalize_route(std::string_view route) {
+        std::string normalized(route);
+        while (normalized.size() > 1 && normalized.back() == '/') {
+            normalized.pop_back();
+        }
+        return normalized;
+    }
+
+    static bool is_safe_relative_subpath(std::string_view rel) {
+        if (rel.find('\0') != std::string_view::npos ||
+            rel.find('\\') != std::string_view::npos) {
+            return false;
+        }
+        const std::string lower = string_utils::to_lower(rel);
+        if (lower.find("%2e") != std::string::npos ||
+            lower.find("%2f") != std::string::npos ||
+            lower.find("%5c") != std::string::npos ||
+            lower.find("%00") != std::string::npos) {
+            return false;
+        }
+
+        std::size_t start = 0;
+        while (start < rel.size()) {
+            const std::size_t slash = rel.find('/', start);
+            const std::string_view segment = (slash == std::string_view::npos)
+                ? rel.substr(start)
+                : rel.substr(start, slash - start);
+            if (segment == "." || segment == "..") {
+                return false;
+            }
+            if (slash == std::string_view::npos) break;
+            start = slash + 1;
+        }
+        return true;
+    }
+
+    static bool is_within_root(
+        const std::filesystem::path& canonical_root,
+        const std::filesystem::path& canonical_candidate) {
+        auto root_it = canonical_root.begin();
+        auto cand_it = canonical_candidate.begin();
+        for (; root_it != canonical_root.end(); ++root_it, ++cand_it) {
+            if (cand_it == canonical_candidate.end() || *cand_it != *root_it) {
+                return false;
+            }
+        }
+        return cand_it != canonical_candidate.end();
+    }
+
+    static std::optional<FileEntry> resolve_from_directories(
+        const std::vector<DirectoryEntry>& directories,
+        std::string_view request_path) {
+        const DirectoryEntry* best_match = nullptr;
+        std::string best_relative;
+
+        for (const auto& entry : directories) {
+            std::string_view rel;
+            bool matched = false;
+            if (entry.prefix == "/") {
+                if (!request_path.empty() && request_path.front() == '/') {
+                    matched = true;
+                    rel = request_path.substr(1);
+                }
+            } else if (request_path == entry.prefix) {
+                matched = true;
+                rel = "";
+            } else if (request_path.size() > entry.prefix.size() &&
+                       request_path.starts_with(entry.prefix) &&
+                       request_path[entry.prefix.size()] == '/') {
+                matched = true;
+                rel = request_path.substr(entry.prefix.size() + 1);
+            }
+
+            if (matched && (!best_match || entry.prefix.size() > best_match->prefix.size())) {
+                best_match = &entry;
+                best_relative = std::string(rel);
+            }
+        }
+
+        if (!best_match) return std::nullopt;
+        if (!is_safe_relative_subpath(best_relative)) return std::nullopt;
+
+        if (best_relative.empty() || best_relative.back() == '/') {
+            best_relative += "index.html";
+        }
+
+        std::error_code ec;
+        const auto canonical_root = std::filesystem::weakly_canonical(best_match->root_directory, ec);
+        if (ec) return std::nullopt;
+
+        const auto canonical_candidate =
+            std::filesystem::weakly_canonical(canonical_root / best_relative, ec);
+        if (ec || !is_within_root(canonical_root, canonical_candidate)) {
+            return std::nullopt;
+        }
+        if (!std::filesystem::is_regular_file(canonical_candidate, ec) || ec) {
+            return std::nullopt;
+        }
+
+        const std::string expected_name = canonical_candidate.filename().string();
+        if (expected_name.empty()) return std::nullopt;
+        return FileEntry{canonical_candidate, expected_name};
+    }
+
+    static std::string normalize_host(std::string_view raw_host) {
+        std::string trimmed = string_utils::trim_ows(raw_host);
+        if (trimmed.empty()) return {};
+
+        std::string_view view(trimmed);
+        if (view.front() == '[') {
+            const std::size_t close_bracket = view.find(']');
+            if (close_bracket != std::string_view::npos) {
+                view = view.substr(0, close_bracket + 1);
+            }
+        } else {
+            const std::size_t colon = view.find(':');
+            if (colon != std::string_view::npos) {
+                view = view.substr(0, colon);
+            }
+        }
+
+        std::string normalized = string_utils::to_lower(view);
+        while (!normalized.empty() && normalized.back() == '.') {
+            normalized.pop_back();
+        }
+        return normalized;
     }
 
 public:
@@ -106,18 +242,100 @@ public:
 
         std::unique_lock lock(mutex_);
         routes_.insert_or_assign(
-            std::move(route), FileEntry{std::move(file), expected_name});
+            normalize_route(route), FileEntry{std::move(file), expected_name});
+        return {};
+    }
+
+    std::expected<void, std::string> set_host_route(
+        std::string host,
+        std::string route,
+        std::filesystem::path file) {
+        if (host.empty()) {
+            return set(std::move(route), std::move(file));
+        }
+        if (route.empty() || route.front() != '/' ||
+            route.find('?') != std::string::npos || route.find('#') != std::string::npos) {
+            return std::unexpected<std::string>("Route must be an absolute URL path without a query or fragment");
+        }
+        const std::string expected_name = file.filename().string();
+        if (expected_name.empty()) {
+            return std::unexpected<std::string>("File path must include a filename");
+        }
+        std::string normalized_host = normalize_host(host);
+        if (normalized_host.empty()) {
+            return std::unexpected<std::string>("Host must not be empty");
+        }
+
+        std::unique_lock lock(mutex_);
+        host_routes_[std::move(normalized_host)].insert_or_assign(
+            normalize_route(route), FileEntry{std::move(file), expected_name});
+        return {};
+    }
+
+    std::expected<void, std::string> set_directory(
+        std::string host,
+        std::string route_prefix,
+        std::filesystem::path directory) {
+        if (route_prefix.empty() || route_prefix.front() != '/' ||
+            route_prefix.find('?') != std::string::npos ||
+            route_prefix.find('#') != std::string::npos) {
+            return std::unexpected<std::string>("Route prefix must be an absolute URL path without a query or fragment");
+        }
+        if (directory.empty()) {
+            return std::unexpected<std::string>("Directory path must not be empty");
+        }
+        const std::string normalized_prefix = normalize_route(route_prefix);
+
+        std::unique_lock lock(mutex_);
+        auto& target_list = [&]() -> std::vector<DirectoryEntry>& {
+            if (host.empty()) return dir_routes_;
+            return host_dir_routes_[normalize_host(host)];
+        }();
+        for (auto& existing : target_list) {
+            if (existing.prefix == normalized_prefix) {
+                existing.root_directory = std::move(directory);
+                return {};
+            }
+        }
+        target_list.push_back(DirectoryEntry{
+            .prefix = normalized_prefix,
+            .root_directory = std::move(directory)
+        });
         return {};
     }
 
     std::expected<FileEntry, std::string> retrieve_file(const HTTPRequest& request) const {
-        const std::string path = route_path(request.target);
+        const std::string raw_path = route_path(request.target);
+        const std::string exact_path = normalize_route(raw_path);
         std::shared_lock lock(mutex_);
-        const auto route = routes_.find(path);
-        if (route == routes_.end()) {
-            return std::unexpected<std::string>("Route not found");
+
+        if (!host_routes_.empty() || !host_dir_routes_.empty()) {
+            if (const auto host_header = request.headers.find("host");
+                host_header != request.headers.end()) {
+                const std::string host = normalize_host(host_header->second);
+                if (const auto host_it = host_routes_.find(host); host_it != host_routes_.end()) {
+                    if (const auto route_it = host_it->second.find(exact_path);
+                        route_it != host_it->second.end()) {
+                        return route_it->second;
+                    }
+                }
+                if (const auto dir_it = host_dir_routes_.find(host); dir_it != host_dir_routes_.end()) {
+                    if (auto found = resolve_from_directories(dir_it->second, raw_path)) {
+                        return *found;
+                    }
+                }
+            }
         }
-        return route->second;
+
+        if (const auto route = routes_.find(exact_path); route != routes_.end()) {
+            return route->second;
+        }
+        if (!dir_routes_.empty()) {
+            if (auto found = resolve_from_directories(dir_routes_, raw_path)) {
+                return *found;
+            }
+        }
+        return std::unexpected<std::string>("Route not found");
     }
 
     std::expected<std::filesystem::path, std::string> retrieve(const HTTPRequest& request) const {
@@ -211,6 +429,26 @@ public:
 
     std::expected<void, std::string> File_Link(std::string route, std::filesystem::path file) {
         return routing_.set(std::move(route), std::move(file));
+    }
+
+    std::expected<void, std::string> File_Link(
+        std::string host,
+        std::string route,
+        std::filesystem::path file) {
+        return routing_.set_host_route(std::move(host), std::move(route), std::move(file));
+    }
+
+    std::expected<void, std::string> Directory_Link(
+        std::string route_prefix,
+        std::filesystem::path directory) {
+        return routing_.set_directory({}, std::move(route_prefix), std::move(directory));
+    }
+
+    std::expected<void, std::string> Directory_Link(
+        std::string host,
+        std::string route_prefix,
+        std::filesystem::path directory) {
+        return routing_.set_directory(std::move(host), std::move(route_prefix), std::move(directory));
     }
 
     std::expected<int, std::string> execute_script(

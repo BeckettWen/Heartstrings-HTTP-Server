@@ -39,31 +39,97 @@ security delete-certificate -c "localhost" ~/Library/Keychains/login.keychain-db
 
 ---
 
-## Running `heartstrings_server_release` (Port `35894`)
+## Running `heartstrings_server_release`
 
-### 1. Plain HTTP (no encryption)
+`heartstrings_server_release` is fully config-driven and only serves routes defined in the config file. By default, it automatically loads `heartstrings.conf` from the **same folder as the executable**:
+
 ```sh
-./build/heartstrings_server_release --mode=http --port=35894
+./build/heartstrings_server_release
+# or specify a custom config path:
+./build/heartstrings_server_release path/to/custom.conf
+./build/heartstrings_server_release --config=path/to/custom.conf
 ```
-Open `http://localhost:35894` in a browser.
 
-### 2. Browser-Transparent Post-Quantum HTTPS (`X25519MLKEM768`)
+### Config Format
+
+Comments start with `#`, whitespace/newlines are flexible, and multiple `config ... :: econfig` blocks can appear in one file.
+
+#### 1. Plain HTTP (no TLS, no post-quantum)
+```text
+config main
+:: protocol=http
+:: post_quantum=off
+:: port=35894
+:: domain=localhost
+:: rules(
+    "@"          => "www/index.html",
+    "blog"       => "www/blog.html",
+    "docs/guide" => "www/guide.html"
+)
+:: econfig
+```
+
+#### 2. Classical HTTPS (TLS without post-quantum)
+```text
+config secure_classical
+:: protocol=https
+:: post_quantum=off
+:: port=35894
+:: domain=localhost
+:: tls_cert="certs/cert.pem"
+:: tls_key="certs/key.pem"
+:: rules(
+    "@" => "www/index.html"
+)
+:: econfig
+```
+
+#### 3. Post-Quantum HTTPS (`X25519MLKEM768`)
 OpenSSL 3.5+ negotiates `X25519MLKEM768` in TLS 1.3 for modern browsers, with classical fallbacks (`X25519:P-256:P-384`):
-```sh
-./build/heartstrings_server_release --mode=https --port=35894 \
-  --cert=build/certs/cert.pem --key=build/certs/key.pem
+```text
+config secure_pq
+:: protocol=https
+:: post_quantum=on
+:: port=35894
+:: domain=localhost
+:: tls_cert="certs/cert.pem"
+:: tls_key="certs/key.pem"
+:: rules(
+    "@" => "www/index.html"
+)
+:: econfig
 ```
-Open `https://localhost:35894` in a browser.
 
-### 3. HTTPS + Application-Layer OHTTP (`/secure`)
+#### 4. Post-Quantum HTTPS + Application-Layer OHTTP (`/secure`)
 For non-browser/OHTTP clients using X-Wing (`ML-KEM-768 + X25519`):
-```sh
-./build/heartstrings_server_release --mode=pqc-ohttp --port=35894 \
-  --cert=build/certs/cert.pem --key=build/certs/key.pem \
-  --pq-module=build/libheartstrings_post_quantum.dylib
+```text
+config pqc
+:: protocol=https
+:: post_quantum=on
+:: port=35894
+:: domain=localhost
+:: tls_cert="certs/cert.pem"
+:: tls_key="certs/key.pem"
+:: pq_module="libheartstrings_post_quantum.dylib"
+:: pq_route="/secure"
+:: rules(
+    "@" => "www/index.html"
+)
+:: econfig
 ```
 
-### Options
-- `--file=<path>`: File to serve at `/` (default: `/tmp/heartstrings_demo.html`)
-- `--port=<port>`: Listening port (default: `35894`)
-- `--mode=http|https|pqc-ohttp`: Server mode (default: `https`)
+### Supported Directives
+- `protocol=http|https` (optional; defaults to `https` if `tls_cert`/`tls_key` are provided, otherwise `http`)
+- `post_quantum=on|off` (or `pqc=on|off`; enables hybrid PQC TLS `X25519MLKEM768` for `https`, and OHTTP when `pq_module` is set)
+- `port=<1..65535>` (required)
+- `domain=<domain>` (required for subdomain or `@` rules)
+- `tls_cert="<path>"`, `tls_key="<path>"` (required for `protocol=https`)
+- `client_ca="<path>"`, `require_client_cert=true|false`
+- `pq_module="<path>"`, `pq_route="/secure"`
+- `max_connections=<N>`, `memory_budget=<bytes>`
+- `rules( "<key>" => "<file_or_dir_path>", ... )` (required):
+  - `"@"` → root domain `/`
+  - `"/path"` → exact URL path on `domain` (or any host if `domain` is omitted; trailing slashes normalized)
+  - `"/prefix/*"` (or target ending in `/`) → directory prefix routing with traversal protection (serves files inside the directory and `index.html` for directory roots)
+  - `"subdomain"` → `subdomain.<domain>` at `/`
+  - `"subdomain/path"` or `"subdomain/prefix/*"` → URL path or directory routing on `subdomain.<domain>`
