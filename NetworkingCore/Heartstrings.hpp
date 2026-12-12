@@ -18,6 +18,7 @@ struct TLSConfiguration {
     std::string private_key_file;
     bool require_client_certificate = false;
     std::string client_ca_file;
+    bool enable_post_quantum = true;
 };
 
 // Compiled public API for the macOS Heartstrings static library.
@@ -52,6 +53,17 @@ public:
     std::expected<void, std::string> File_Link(
         std::string route,
         std::filesystem::path file);
+    std::expected<void, std::string> File_Link(
+        std::string host,
+        std::string route,
+        std::filesystem::path file);
+    std::expected<void, std::string> Directory_Link(
+        std::string route_prefix,
+        std::filesystem::path directory);
+    std::expected<void, std::string> Directory_Link(
+        std::string host,
+        std::string route_prefix,
+        std::filesystem::path directory);
     // Runs a local script requested by the embedding interface; never called for HTTP requests.
     std::expected<int, std::string> execute_script(
         const std::filesystem::path& script,

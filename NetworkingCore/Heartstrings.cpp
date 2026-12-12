@@ -34,7 +34,8 @@ std::expected<void, std::string> Server::enable_tls(TLSConfiguration configurati
         .certificate_chain_file = std::move(configuration.certificate_chain_file),
         .private_key_file = std::move(configuration.private_key_file),
         .require_client_certificate = configuration.require_client_certificate,
-        .client_ca_file = std::move(configuration.client_ca_file)
+        .client_ca_file = std::move(configuration.client_ca_file),
+        .enable_post_quantum = configuration.enable_post_quantum
     };
     return implementation_->server.enable_tls(std::move(internal_configuration));
 }
@@ -60,6 +61,27 @@ std::expected<void, std::string> Server::File_Link(
     std::string route,
     std::filesystem::path file) {
     return implementation_->server.File_Link(std::move(route), std::move(file));
+}
+
+std::expected<void, std::string> Server::File_Link(
+    std::string host,
+    std::string route,
+    std::filesystem::path file) {
+    return implementation_->server.File_Link(std::move(host), std::move(route), std::move(file));
+}
+
+std::expected<void, std::string> Server::Directory_Link(
+    std::string route_prefix,
+    std::filesystem::path directory) {
+    return implementation_->server.Directory_Link(std::move(route_prefix), std::move(directory));
+}
+
+std::expected<void, std::string> Server::Directory_Link(
+    std::string host,
+    std::string route_prefix,
+    std::filesystem::path directory) {
+    return implementation_->server.Directory_Link(
+        std::move(host), std::move(route_prefix), std::move(directory));
 }
 
 std::expected<int, std::string> Server::execute_script(

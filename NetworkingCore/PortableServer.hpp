@@ -41,6 +41,7 @@ struct TLSConfiguration {
     std::string private_key_file;
     bool require_client_certificate = false;
     std::string client_ca_file;
+    bool enable_post_quantum = true;
 };
 
 class socket_native {
@@ -137,9 +138,13 @@ private:
             SSL_CTX_set_verify(
                 context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
         }
-        // Prefer hybrid post-quantum key exchange (OpenSSL 3.5+) with classical fallbacks.
-        if (SSL_CTX_set1_groups_list(context, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
-            ERR_clear_error();
+        if (configuration.enable_post_quantum) {
+            // Prefer hybrid post-quantum key exchange (OpenSSL 3.5+) with classical fallbacks.
+            if (SSL_CTX_set1_groups_list(context, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
+                ERR_clear_error();
+                SSL_CTX_set1_groups_list(context, "X25519:P-256:P-384");
+            }
+        } else {
             SSL_CTX_set1_groups_list(context, "X25519:P-256:P-384");
         }
         return context;
@@ -585,6 +590,22 @@ public:
     std::expected<void, std::string> File_Link(
         std::string route, std::filesystem::path file) {
         return application_handler_.File_Link(std::move(route), std::move(file));
+    }
+
+    std::expected<void, std::string> File_Link(
+        std::string host, std::string route, std::filesystem::path file) {
+        return application_handler_.File_Link(std::move(host), std::move(route), std::move(file));
+    }
+
+    std::expected<void, std::string> Directory_Link(
+        std::string route_prefix, std::filesystem::path directory) {
+        return application_handler_.Directory_Link(std::move(route_prefix), std::move(directory));
+    }
+
+    std::expected<void, std::string> Directory_Link(
+        std::string host, std::string route_prefix, std::filesystem::path directory) {
+        return application_handler_.Directory_Link(
+            std::move(host), std::move(route_prefix), std::move(directory));
     }
 
     std::expected<int, std::string> execute_script(

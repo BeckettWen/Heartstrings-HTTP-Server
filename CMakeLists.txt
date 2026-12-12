@@ -19,6 +19,21 @@ if(GTest_FOUND)
     target_link_libraries(heartstrings_handler_tests PRIVATE GTest::gtest_main Threads::Threads ${CMAKE_DL_LIBS})
 
     add_test(NAME heartstrings_handler_tests COMMAND heartstrings_handler_tests)
+
+    add_executable(heartstrings_config_parser_tests tests/config_parser_tests.cpp)
+    target_compile_features(heartstrings_config_parser_tests PRIVATE cxx_std_23)
+    target_include_directories(heartstrings_config_parser_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(heartstrings_config_parser_tests PRIVATE GTest::gtest_main Threads::Threads ${CMAKE_DL_LIBS})
+
+    add_test(NAME heartstrings_config_parser_tests COMMAND heartstrings_config_parser_tests)
+
+    add_executable(heartstrings_general_server_tests tests/general_server_tests.cpp)
+    target_compile_features(heartstrings_general_server_tests PRIVATE cxx_std_23)
+    target_include_directories(heartstrings_general_server_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(heartstrings_general_server_tests PRIVATE GTest::gtest_main Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(heartstrings_general_server_tests heartstrings_server_release)
+
+    add_test(NAME heartstrings_general_server_tests COMMAND heartstrings_general_server_tests)
 endif()
 
 add_library(heartstrings STATIC NetworkingCore/Heartstrings.cpp)
@@ -38,7 +53,7 @@ if(GTest_FOUND)
     target_link_libraries(heartstrings_post_quantum_portable_tests PRIVATE
         GTest::gtest_main OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
 endif()
-add_executable(heartstrings_server_release tests/pqc_demo_server.cpp)
+add_executable(heartstrings_server_release NetworkingCore/ServerMain.cpp)
 target_compile_features(heartstrings_server_release PRIVATE cxx_std_23)
 target_link_libraries(heartstrings_server_release PRIVATE heartstrings)
 set(HEARTSTRINGS_PQ_STATICLIB "${CMAKE_CURRENT_SOURCE_DIR}/PostQuantum/target/release/libheartstrings_post_quantum.a")
@@ -46,3 +61,13 @@ if(EXISTS "${HEARTSTRINGS_PQ_STATICLIB}")
     target_compile_definitions(heartstrings_server_release PRIVATE HEARTSTRINGS_PQ_STATIC)
     target_link_libraries(heartstrings_server_release PRIVATE "${HEARTSTRINGS_PQ_STATICLIB}")
 endif()
+
+add_custom_command(TARGET heartstrings_server_release POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/general/heartstrings.conf"
+        "$<TARGET_FILE_DIR:heartstrings_server_release>/heartstrings.conf"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/general/www"
+        "$<TARGET_FILE_DIR:heartstrings_server_release>/www"
+    COMMENT "Copying heartstrings.conf and www/ next to heartstrings_server_release"
+)
