@@ -14,6 +14,7 @@ public:
 
 private:
     mutable std::mutex mutex_;
+    std::size_t max_requests_per_window_ = requests_per_window;
     std::unordered_map<std::string, std::size_t> request_counts_;
     std::chrono::steady_clock::time_point window_started_ =
         std::chrono::steady_clock::now();
@@ -33,7 +34,7 @@ public:
         std::lock_guard lock(mutex_);
         expire_window_locked();
         const std::size_t count = request_counts_[ip_address];
-        if (count >= requests_per_window) return false;
+        if (count >= max_requests_per_window_) return false;
         ++request_counts_[ip_address];
         return true;
     }
@@ -52,15 +53,17 @@ public:
         return status_code >= 200 && status_code < 400;
     }
 
-    std::expected<void, std::string> set_rate_limit(std::size_t& rate_limit_input){
-        try
-        {
-            rate_limit_input = requests_per_window;
+    std::expected<void, std::string> set_rate_limit(std::size_t limit) {
+        if (limit == 0) {
+            return std::unexpected<std::string>("Rate limit must be greater than zero");
         }
-        catch(const std::exception& e)
-        {
-            return std::unexpected<std::string>(e.what());
-        }
+        std::lock_guard lock(mutex_);
+        max_requests_per_window_ = limit;
         return {};
+    }
+
+    std::size_t rate_limit() const {
+        std::lock_guard lock(mutex_);
+        return max_requests_per_window_;
     }
 };

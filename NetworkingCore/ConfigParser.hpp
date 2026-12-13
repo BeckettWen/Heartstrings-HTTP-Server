@@ -44,6 +44,8 @@ struct ServerConfig {
     std::string pq_route = "/secure";
     std::optional<std::size_t> max_connections;
     std::optional<std::size_t> memory_budget;
+    std::optional<std::size_t> request_timeout_ms;
+    std::optional<std::size_t> tls_handshake_timeout_ms;
     std::vector<RoutingRule> rules;
 
     std::expected<std::vector<ResolvedRule>, std::string> resolve_rules() const {
@@ -531,6 +533,18 @@ private:
                     return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
                 }
                 config.memory_budget = *parsed;
+            } else if (*directive == "request_timeout_ms") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.request_timeout_ms = *parsed;
+            } else if (*directive == "tls_handshake_timeout_ms") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.tls_handshake_timeout_ms = *parsed;
             } else {
                 return std::unexpected<std::string>(
                     error_at(dir_line, dir_col, "Unknown directive '" + *directive + "'"));

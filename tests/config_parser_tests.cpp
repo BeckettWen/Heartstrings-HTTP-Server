@@ -312,3 +312,57 @@ config paths
     EXPECT_EQ((*resolved)[2].file_path, "/var/www/blog_assets");
     EXPECT_TRUE((*resolved)[2].is_directory);
 }
+
+TEST(ConfigParser, parsesOptionalTimeoutDirectivesAndDefaultsToUnset) {
+    const std::string with_timeouts = R"(
+config timed
+:: protocol=https
+:: port=8443
+:: domain=localhost
+:: tls_cert="cert.pem"
+:: tls_key="key.pem"
+:: request_timeout_ms=5000
+:: tls_handshake_timeout_ms=2500
+:: rules(
+    "@" => "index.html"
+)
+:: econfig
+)";
+
+    auto parsed = Heartstrings::ConfigParser::parse(with_timeouts);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    ASSERT_EQ(parsed->size(), 1U);
+    ASSERT_TRUE((*parsed)[0].request_timeout_ms.has_value());
+    EXPECT_EQ(*(*parsed)[0].request_timeout_ms, 5000U);
+    ASSERT_TRUE((*parsed)[0].tls_handshake_timeout_ms.has_value());
+    EXPECT_EQ(*(*parsed)[0].tls_handshake_timeout_ms, 2500U);
+
+    const std::string without_timeouts = R"(
+config defaults
+:: protocol=http
+:: port=8080
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+)";
+
+    auto parsed_defaults = Heartstrings::ConfigParser::parse(without_timeouts);
+    ASSERT_TRUE(parsed_defaults.has_value()) << parsed_defaults.error();
+    ASSERT_EQ(parsed_defaults->size(), 1U);
+    EXPECT_FALSE((*parsed_defaults)[0].request_timeout_ms.has_value());
+    EXPECT_FALSE((*parsed_defaults)[0].tls_handshake_timeout_ms.has_value());
+
+    const std::string zero_timeout = R"(
+config invalid_timeout
+:: protocol=http
+:: port=8080
+:: tls_handshake_timeout_ms=0
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+)";
+    auto rejected = Heartstrings::ConfigParser::parse(zero_timeout);
+    EXPECT_FALSE(rejected.has_value());
+}

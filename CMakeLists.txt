@@ -52,6 +52,15 @@ if(GTest_FOUND)
     target_compile_features(heartstrings_post_quantum_portable_tests PRIVATE cxx_std_23)
     target_link_libraries(heartstrings_post_quantum_portable_tests PRIVATE
         GTest::gtest_main OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+
+    add_executable(heartstrings_tier1_hardening_tests tests/tier1_hardening_tests.cpp)
+    target_compile_features(heartstrings_tier1_hardening_tests PRIVATE cxx_std_23)
+    target_compile_definitions(heartstrings_tier1_hardening_tests PRIVATE
+        HEARTSTRINGS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(heartstrings_tier1_hardening_tests PRIVATE
+        GTest::gtest_main OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+
+    add_test(NAME heartstrings_tier1_hardening_tests COMMAND heartstrings_tier1_hardening_tests)
 endif()
 add_executable(heartstrings_server_release NetworkingCore/ServerMain.cpp)
 target_compile_features(heartstrings_server_release PRIVATE cxx_std_23)

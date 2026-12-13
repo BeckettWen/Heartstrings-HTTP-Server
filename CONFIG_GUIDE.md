@@ -91,6 +91,8 @@ config main
 | `pq_route` | No | Absolute path | OHTTP encrypted POST endpoint path (default: `/secure`). |
 | `max_connections` | No | Positive integer | Maximum concurrent connections (default: `128`). |
 | `memory_budget` | No | Positive integer (bytes) | Payload memory budget (default: `536870912` / 512 MiB). |
+| `request_timeout_ms` | No | Positive integer (ms) | Maximum time to receive a complete HTTP request (default: `30000` / 30s). |
+| `tls_handshake_timeout_ms` | No | Positive integer (ms) | Maximum time to complete a TLS handshake (default: `10000` / 10s). |
 | `rules(...)` | **Yes** | `"<key>" => "<target>"` entries | Routing table. At least one rule is required. |
 
 ---

@@ -1,8 +1,10 @@
 #include "ConfigParser.hpp"
 #include "PortableServer.hpp"
+#include "../ProjectVersionInfo.h"
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <fcntl.h>
@@ -64,14 +66,10 @@ extern "C" std::int32_t heartstrings_swift_prepare_file_response(
 
 namespace {
 
-std::vector<socket_native*> g_servers;
+volatile std::sig_atomic_t g_shutdown_requested = 0;
 
 void handle_signal(int) {
-    for (socket_native* server : g_servers) {
-        if (server != nullptr) {
-            server->stop();
-        }
-    }
+    g_shutdown_requested = 1;
 }
 
 void print_usage(const char* argv0) {
@@ -135,6 +133,8 @@ std::filesystem::path resolve_path(
 } // namespace
 
 int main(int argc, char* argv[]) {
+    std::signal(SIGPIPE, SIG_IGN);
+
     std::filesystem::path config_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -191,7 +191,7 @@ int main(int argc, char* argv[]) {
     instances.reserve(parsed_configs->size());
 
     for (auto& cfg : *parsed_configs) {
-        const int http_port = (cfg.protocol == "http") ? cfg.port : 0;
+        const int http_port = (cfg.protocol == "http") ? cfg.port : socket_native::disabled_port;
         auto server = std::make_unique<socket_native>(http_port);
 
         if (cfg.max_connections) {
@@ -203,6 +203,22 @@ int main(int argc, char* argv[]) {
         if (cfg.memory_budget) {
             if (auto res = server->set_memory_budget(*cfg.memory_budget); !res) {
                 std::cerr << "[" << cfg.name << "] set_memory_budget failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.request_timeout_ms) {
+            if (auto res = server->set_request_read_timeout(
+                    std::chrono::milliseconds(*cfg.request_timeout_ms));
+                !res) {
+                std::cerr << "[" << cfg.name << "] set_request_read_timeout failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.tls_handshake_timeout_ms) {
+            if (auto res = server->set_tls_handshake_timeout(
+                    std::chrono::milliseconds(*cfg.tls_handshake_timeout_ms));
+                !res) {
+                std::cerr << "[" << cfg.name << "] set_tls_handshake_timeout failed: " << res.error() << "\n";
                 return 1;
             }
         }
@@ -276,11 +292,28 @@ int main(int argc, char* argv[]) {
             }
             return 1;
         }
-        g_servers.push_back(instance.server.get());
     }
 
+    g_shutdown_requested = 0;
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+
+    std::atomic<bool> shutdown_watcher_done{false};
+    std::jthread shutdown_watcher([&instances, &shutdown_watcher_done]() {
+        while (!shutdown_watcher_done.load(std::memory_order_acquire)) {
+            if (g_shutdown_requested != 0) {
+                for (auto& instance : instances) {
+                    instance.server->stop();
+                }
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    });
+
+    const ProjectVersionInfo version_info{};
+    std::cout << "Heartstrings HTTP Server " << version_info.version << " "
+              << version_info.minor_version << " (" << version_info.channel << ")\n";
 
     for (const auto& instance : instances) {
         std::cout << "[" << instance.config.name << "] listening ("
@@ -321,5 +354,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    shutdown_watcher_done.store(true, std::memory_order_release);
     return exit_code.load();
 }

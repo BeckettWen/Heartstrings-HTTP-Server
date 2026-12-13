@@ -50,10 +50,18 @@ private:
     static constexpr std::size_t file_transfer_chunk_size_ = 64 * 1024;
     static constexpr std::size_t default_maximum_connections_ = 128;
     static constexpr std::size_t default_memory_budget_ = 512 * 1024 * 1024;
+    static constexpr auto default_request_read_timeout_ = std::chrono::seconds(30);
+    static constexpr auto default_tls_handshake_timeout_ = std::chrono::seconds(10);
     static constexpr auto keep_alive_idle_timeout_ = std::chrono::seconds(30);
 
+    struct ClientWorker {
+        std::shared_ptr<std::atomic<bool>> finished;
+        std::jthread thread;
+    };
+
     int requested_port_ = 0;
-    std::chrono::milliseconds request_read_timeout_ = std::chrono::seconds(30);
+    std::chrono::milliseconds request_read_timeout_ = default_request_read_timeout_;
+    std::chrono::milliseconds tls_handshake_timeout_ = default_tls_handshake_timeout_;
     std::size_t maximum_connections_ = default_maximum_connections_;
     std::size_t memory_budget_ = default_memory_budget_;
     int bound_port_ = 0;
@@ -64,13 +72,14 @@ private:
     std::optional<TLSConfiguration> tls_configuration_;
     std::atomic<bool> stop_requested_ = false;
     std::atomic<std::size_t> active_connections_ = 0;
+    std::atomic<std::size_t> worker_thread_count_ = 0;
     bool started_ = false;
     bool run_finished_ = false;
     ApplicationHandler application_handler_;
     IPRateLimiter ip_rate_limiter_;
     std::mutex clients_mutex_;
     std::unordered_set<int> active_sockets_;
-    std::vector<std::jthread> client_threads_;
+    std::vector<ClientWorker> client_threads_;
 
     static std::string socket_error(std::string_view operation) {
         return std::string(operation) + ": " +
@@ -119,6 +128,10 @@ private:
         SSL_CTX* context = SSL_CTX_new(TLS_server_method());
         if (context == nullptr) {
             return std::unexpected<std::string>("Could not create TLS context");
+        }
+        if (SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
+            SSL_CTX_free(context);
+            return std::unexpected<std::string>("Could not set minimum TLS version");
         }
         if (SSL_CTX_use_certificate_chain_file(
                 context, configuration.certificate_chain_file.c_str()) != 1 ||
@@ -346,12 +359,66 @@ private:
         return true;
     }
 
+    bool complete_tls_handshake(int descriptor, SSL* session) {
+        const int original_flags = fcntl(descriptor, F_GETFL, 0);
+        if (original_flags == -1 ||
+            fcntl(descriptor, F_SETFL, original_flags | O_NONBLOCK) == -1) {
+            return false;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + tls_handshake_timeout_;
+        bool handshake_ok = false;
+
+        while (!stop_requested_.load()) {
+            const int result = SSL_accept(session);
+            if (result == 1) {
+                handshake_ok = true;
+                break;
+            }
+            const int ssl_error = SSL_get_error(session, result);
+            if (ssl_error != SSL_ERROR_WANT_READ && ssl_error != SSL_ERROR_WANT_WRITE) {
+                break;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                break;
+            }
+            const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            const int wait_ms = static_cast<int>(
+                std::clamp<long long>(remaining_ms, 1, 100));
+            const short events = (ssl_error == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+            pollfd pfd{descriptor, events, 0};
+            const int poll_res = ::poll(&pfd, 1, wait_ms);
+            if (poll_res < 0 && errno != EINTR) {
+                break;
+            }
+            if (poll_res > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                break;
+            }
+        }
+
+        if (handshake_ok &&
+            fcntl(descriptor, F_SETFL, original_flags & ~O_NONBLOCK) == -1) {
+            return false;
+        }
+        return handshake_ok;
+    }
+
+    void reap_finished_threads() {
+        std::erase_if(client_threads_, [](const ClientWorker& worker) {
+            return worker.finished->load(std::memory_order_acquire);
+        });
+        worker_thread_count_.store(client_threads_.size(), std::memory_order_relaxed);
+    }
+
     void serve_client(int descriptor, bool use_tls, const std::string& ip_address) {
         SSL* session = nullptr;
         if (use_tls) {
             session = SSL_new(tls_context_);
             if (session == nullptr || SSL_set_fd(session, descriptor) != 1 ||
-                SSL_accept(session) != 1) {
+                !complete_tls_handshake(descriptor, session)) {
                 if (session != nullptr) SSL_free(session);
                 close(descriptor);
                 forget_client(descriptor);
@@ -492,13 +559,18 @@ private:
                 return;
             }
             // Some POSIX systems inherit the listener's non-blocking flag.
-            // Client threads and SSL_accept expect blocking sockets.
+            // Client threads expect blocking sockets after the TLS handshake.
             const int client_flags = fcntl(descriptor, F_GETFL, 0);
             if (client_flags == -1 ||
                 fcntl(descriptor, F_SETFL, client_flags & ~O_NONBLOCK) == -1) {
                 close(descriptor);
                 continue;
             }
+#if defined(SO_NOSIGPIPE)
+            int no_sigpipe = 1;
+            (void)setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
+            reap_finished_threads();
             const std::size_t active = active_connections_.fetch_add(1);
             if (active >= maximum_connections_) {
                 active_connections_.fetch_sub(1);
@@ -514,14 +586,24 @@ private:
             if (inet_ntop(AF_INET, &client_address.sin_addr, ip_buffer, sizeof(ip_buffer)) != nullptr) {
                 ip_address = ip_buffer;
             }
-            client_threads_.emplace_back(
-                [this, descriptor, use_tls, ip_address] {
+            auto finished = std::make_shared<std::atomic<bool>>(false);
+            client_threads_.push_back(ClientWorker{
+                .finished = finished,
+                .thread = std::jthread([this, descriptor, use_tls, ip_address, finished] {
+                    struct FinishGuard {
+                        std::shared_ptr<std::atomic<bool>> flag;
+                        ~FinishGuard() { flag->store(true, std::memory_order_release); }
+                    } guard{finished};
                     serve_client(descriptor, use_tls, ip_address);
-                });
+                })
+            });
+            worker_thread_count_.store(client_threads_.size(), std::memory_order_relaxed);
         }
     }
 
 public:
+    static constexpr int disabled_port = -1;
+
     explicit socket_native(int port) : requested_port_(port) {}
 
     socket_native(int port, std::chrono::milliseconds request_read_timeout)
@@ -587,6 +669,28 @@ public:
         return {};
     }
 
+    std::expected<void, std::string> set_request_read_timeout(std::chrono::milliseconds timeout) {
+        if (started_) {
+            return std::unexpected<std::string>("Request read timeout must be configured before start()");
+        }
+        if (timeout <= std::chrono::milliseconds::zero()) {
+            return std::unexpected<std::string>("Request read timeout must be greater than zero");
+        }
+        request_read_timeout_ = timeout;
+        return {};
+    }
+
+    std::expected<void, std::string> set_tls_handshake_timeout(std::chrono::milliseconds timeout) {
+        if (started_) {
+            return std::unexpected<std::string>("TLS handshake timeout must be configured before start()");
+        }
+        if (timeout <= std::chrono::milliseconds::zero()) {
+            return std::unexpected<std::string>("TLS handshake timeout must be greater than zero");
+        }
+        tls_handshake_timeout_ = timeout;
+        return {};
+    }
+
     std::expected<void, std::string> File_Link(
         std::string route, std::filesystem::path file) {
         return application_handler_.File_Link(std::move(route), std::move(file));
@@ -616,11 +720,19 @@ public:
 
     std::expected<void, std::string> start() {
         if (started_) return std::unexpected<std::string>("Server has already been started");
-        if (requested_port_ < 0 || requested_port_ > 65535) {
+        if (requested_port_ != disabled_port &&
+            (requested_port_ < 0 || requested_port_ > 65535)) {
             return std::unexpected<std::string>("Port must be between 0 and 65535");
+        }
+        if (requested_port_ == disabled_port && !tls_configuration_) {
+            return std::unexpected<std::string>(
+                "HTTP listener is disabled and TLS is not configured");
         }
         if (request_read_timeout_ <= std::chrono::milliseconds::zero()) {
             return std::unexpected<std::string>("Request read timeout must be greater than zero");
+        }
+        if (tls_handshake_timeout_ <= std::chrono::milliseconds::zero()) {
+            return std::unexpected<std::string>("TLS handshake timeout must be greater than zero");
         }
 
         if (tls_configuration_) {
@@ -628,21 +740,25 @@ public:
             if (!context) return std::unexpected<std::string>(context.error());
             tls_context_ = *context;
         }
-        auto http_listener = create_listener(requested_port_, bound_port_);
-        if (!http_listener) {
-            if (tls_context_ != nullptr) {
-                SSL_CTX_free(tls_context_);
-                tls_context_ = nullptr;
+        if (requested_port_ >= 0) {
+            auto http_listener = create_listener(requested_port_, bound_port_);
+            if (!http_listener) {
+                if (tls_context_ != nullptr) {
+                    SSL_CTX_free(tls_context_);
+                    tls_context_ = nullptr;
+                }
+                return std::unexpected<std::string>(http_listener.error());
             }
-            return std::unexpected<std::string>(http_listener.error());
+            listener_socket_ = *http_listener;
         }
-        listener_socket_ = *http_listener;
 
         if (tls_configuration_) {
             auto tls_listener = create_listener(tls_configuration_->port, bound_tls_port_);
             if (!tls_listener) {
-                close(listener_socket_);
-                listener_socket_ = -1;
+                if (listener_socket_ >= 0) {
+                    close(listener_socket_);
+                    listener_socket_ = -1;
+                }
                 SSL_CTX_free(tls_context_);
                 tls_context_ = nullptr;
                 return std::unexpected<std::string>(tls_listener.error());
@@ -660,9 +776,12 @@ public:
 
         std::string run_error;
         while (!stop_requested_.load()) {
+            reap_finished_threads();
             std::array<pollfd, 2> events{};
             nfds_t event_count = 0;
-            events[event_count++] = {listener_socket_, POLLIN, 0};
+            if (listener_socket_ >= 0) {
+                events[event_count++] = {listener_socket_, POLLIN, 0};
+            }
             if (tls_listener_socket_ >= 0) {
                 events[event_count++] = {tls_listener_socket_, POLLIN, 0};
             }
@@ -693,6 +812,7 @@ public:
             }
         }
         client_threads_.clear();
+        worker_thread_count_.store(0, std::memory_order_relaxed);
         run_finished_ = true;
         if (!run_error.empty()) return std::unexpected<std::string>(std::move(run_error));
         return {};
@@ -708,4 +828,7 @@ public:
 
     int port() const noexcept { return bound_port_; }
     int https_port() const noexcept { return bound_tls_port_; }
+    std::size_t worker_thread_count() const noexcept {
+        return worker_thread_count_.load(std::memory_order_relaxed);
+    }
 };

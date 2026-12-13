@@ -11,6 +11,35 @@
 #include "../NetworkingCore/ApplicationHandler.hpp"
 #include "../Subsystems/IPRateLimiter.hpp"
 
+#ifdef __APPLE__
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+extern "C" std::int32_t heartstrings_swift_prepare_file_response(
+    const char* path,
+    std::int32_t is_get_request,
+    std::int32_t* descriptor_out,
+    std::uint64_t* size_out,
+    char* content_type_out,
+    std::uint32_t content_type_capacity) {
+    if (!path || !descriptor_out || !size_out) return 1;
+    struct stat st {};
+    if (::stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 1;
+    *size_out = static_cast<std::uint64_t>(st.st_size);
+    *descriptor_out = is_get_request ? ::open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (is_get_request && *descriptor_out < 0) return 1;
+    if (content_type_out && content_type_capacity > 0) {
+        std::string ext = std::filesystem::path(path).extension().string();
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const char* mime = (ext == ".txt") ? "text/plain; charset=utf-8"
+            : (ext == ".html" || ext == ".htm") ? "text/html; charset=utf-8"
+            : "application/octet-stream";
+        std::snprintf(content_type_out, static_cast<std::size_t>(content_type_capacity), "%s", mime);
+    }
+    return 0;
+}
+#endif
+
 namespace {
 
 struct temporary_files {
@@ -49,6 +78,25 @@ TEST(IPRateLimiter, limitsSuccessfulRequestsPerFixedWindow) {
 
     limiter.release_reservation("127.0.0.1");
     EXPECT_TRUE(limiter.reserve("127.0.0.1"));
+}
+
+TEST(IPRateLimiter, setRateLimitUpdatesThresholdAndRejectsZero) {
+    IPRateLimiter limiter;
+    EXPECT_EQ(limiter.rate_limit(), IPRateLimiter::requests_per_window);
+
+    auto invalid = limiter.set_rate_limit(0);
+    EXPECT_FALSE(invalid.has_value());
+    EXPECT_EQ(limiter.rate_limit(), IPRateLimiter::requests_per_window);
+
+    auto updated = limiter.set_rate_limit(3);
+    ASSERT_TRUE(updated.has_value()) << updated.error();
+    EXPECT_EQ(limiter.rate_limit(), 3U);
+
+    EXPECT_TRUE(limiter.reserve("10.0.0.1"));
+    EXPECT_TRUE(limiter.reserve("10.0.0.1"));
+    EXPECT_TRUE(limiter.reserve("10.0.0.1"));
+    EXPECT_FALSE(limiter.reserve("10.0.0.1"));
+    EXPECT_TRUE(limiter.reserve("10.0.0.2"));
 }
 
 TEST(ApplicationHandler, replacementAndQueryLookupUseOnlyTheLinkedFile) {
