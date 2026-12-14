@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -90,7 +91,8 @@ namespace string_utils {
 
 class HTTPParser {
 private:
-    Data data_;
+    Data owned_data_;
+    std::span<const std::uint8_t> data_;
     std::size_t cursor_ = 0;
     std::size_t maximum_body_size_;
     std::size_t maximum_header_size_;
@@ -376,10 +378,37 @@ public:
         std::size_t maximum_body_size = default_maximum_body_size,
         std::size_t maximum_header_size = default_maximum_header_size,
         std::size_t maximum_header_count = default_maximum_header_count)
-        : data_(std::move(data)),
+        : owned_data_(std::move(data)),
+          data_(owned_data_),
           maximum_body_size_(maximum_body_size),
           maximum_header_size_(maximum_header_size),
           maximum_header_count_(maximum_header_count) {}
+
+    explicit HTTPParser(
+        std::span<const std::uint8_t> view,
+        std::size_t maximum_body_size = default_maximum_body_size,
+        std::size_t maximum_header_size = default_maximum_header_size,
+        std::size_t maximum_header_count = default_maximum_header_count)
+        : data_(view),
+          maximum_body_size_(maximum_body_size),
+          maximum_header_size_(maximum_header_size),
+          maximum_header_count_(maximum_header_count) {}
+
+    // Returns the byte offset immediately after the CRLFCRLF header terminator,
+    // or std::nullopt if the headers are still incomplete.
+    static std::optional<std::size_t> find_header_end(
+        std::span<const std::uint8_t> buffer,
+        std::size_t start_offset = 0) noexcept {
+        if (buffer.size() < 4) return std::nullopt;
+        std::size_t i = start_offset > 3 ? start_offset - 3 : 0;
+        for (; i + 3 < buffer.size(); ++i) {
+            if (buffer[i] == '\r' && buffer[i + 1] == '\n' &&
+                buffer[i + 2] == '\r' && buffer[i + 3] == '\n') {
+                return i + 4;
+            }
+        }
+        return std::nullopt;
+    }
 
     std::expected<HTTPRequest, HTTPParserError> parse() {
         if (auto leading_lines = skip_leading_empty_lines(); !leading_lines) {
@@ -515,8 +544,15 @@ public:
     }
 
     std::expected<void, std::string> inputData(Data& input_data) {
-        data_ = input_data;
+        owned_data_ = input_data;
+        data_ = owned_data_;
         cursor_ = 0;
         return {};
+    }
+
+    void inputView(std::span<const std::uint8_t> view) noexcept {
+        owned_data_.clear();
+        data_ = view;
+        cursor_ = 0;
     }
 };

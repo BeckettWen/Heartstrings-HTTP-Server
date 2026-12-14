@@ -1,8 +1,10 @@
 #include "ConfigParser.hpp"
 #include "PortableServer.hpp"
+#include "../ProjectVersionInfo.h"
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <fcntl.h>
@@ -38,25 +40,8 @@ extern "C" std::int32_t heartstrings_swift_prepare_file_response(
     *descriptor_out = is_get_request ? ::open(path, O_RDONLY) : -1;
     if (is_get_request && *descriptor_out < 0) return 1;
     if (content_type_out && content_type_capacity > 0) {
-        std::string ext = std::filesystem::path(path).extension().string();
-        for (char& ch : ext) {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        }
-        static const std::unordered_map<std::string, const char*> mime_types{
-            {".css", "text/css; charset=utf-8"},
-            {".htm", "text/html; charset=utf-8"},
-            {".html", "text/html; charset=utf-8"},
-            {".js", "text/javascript; charset=utf-8"},
-            {".json", "application/json"},
-            {".jpg", "image/jpeg"},
-            {".jpeg", "image/jpeg"},
-            {".png", "image/png"},
-            {".svg", "image/svg+xml"},
-            {".txt", "text/plain; charset=utf-8"},
-        };
-        const auto it = mime_types.find(ext);
-        const char* mime = (it == mime_types.end()) ? "application/octet-stream" : it->second;
-        std::snprintf(content_type_out, static_cast<std::size_t>(content_type_capacity), "%s", mime);
+        const std::string mime = Heartstrings::mime_type_for_path(std::filesystem::path(path));
+        std::snprintf(content_type_out, static_cast<std::size_t>(content_type_capacity), "%s", mime.c_str());
     }
     return 0;
 }
@@ -64,14 +49,10 @@ extern "C" std::int32_t heartstrings_swift_prepare_file_response(
 
 namespace {
 
-std::vector<socket_native*> g_servers;
+volatile std::sig_atomic_t g_shutdown_requested = 0;
 
 void handle_signal(int) {
-    for (socket_native* server : g_servers) {
-        if (server != nullptr) {
-            server->stop();
-        }
-    }
+    g_shutdown_requested = 1;
 }
 
 void print_usage(const char* argv0) {
@@ -135,6 +116,8 @@ std::filesystem::path resolve_path(
 } // namespace
 
 int main(int argc, char* argv[]) {
+    std::signal(SIGPIPE, SIG_IGN);
+
     std::filesystem::path config_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -191,7 +174,7 @@ int main(int argc, char* argv[]) {
     instances.reserve(parsed_configs->size());
 
     for (auto& cfg : *parsed_configs) {
-        const int http_port = (cfg.protocol == "http") ? cfg.port : 0;
+        const int http_port = (cfg.protocol == "http") ? cfg.port : socket_native::disabled_port;
         auto server = std::make_unique<socket_native>(http_port);
 
         if (cfg.max_connections) {
@@ -203,6 +186,129 @@ int main(int argc, char* argv[]) {
         if (cfg.memory_budget) {
             if (auto res = server->set_memory_budget(*cfg.memory_budget); !res) {
                 std::cerr << "[" << cfg.name << "] set_memory_budget failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.request_timeout_ms) {
+            if (auto res = server->set_request_read_timeout(
+                    std::chrono::milliseconds(*cfg.request_timeout_ms));
+                !res) {
+                std::cerr << "[" << cfg.name << "] set_request_read_timeout failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.tls_handshake_timeout_ms) {
+            if (auto res = server->set_tls_handshake_timeout(
+                    std::chrono::milliseconds(*cfg.tls_handshake_timeout_ms));
+                !res) {
+                std::cerr << "[" << cfg.name << "] set_tls_handshake_timeout failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.bind_address) {
+            if (auto res = server->set_bind_address(*cfg.bind_address); !res) {
+                std::cerr << "[" << cfg.name << "] set_bind_address failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.shutdown_timeout_ms) {
+            if (auto res = server->set_shutdown_timeout(
+                    std::chrono::milliseconds(*cfg.shutdown_timeout_ms));
+                !res) {
+                std::cerr << "[" << cfg.name << "] set_shutdown_timeout failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.rate_limit) {
+            if (auto res = server->set_rate_limit(*cfg.rate_limit); !res) {
+                std::cerr << "[" << cfg.name << "] set_rate_limit failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.rate_limit_window_s) {
+            if (auto res = server->set_rate_limit_window(
+                    std::chrono::seconds(*cfg.rate_limit_window_s));
+                !res) {
+                std::cerr << "[" << cfg.name << "] set_rate_limit_window failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.rate_limit_max_tracked_ips) {
+            if (auto res = server->set_rate_limit_max_tracked_ips(*cfg.rate_limit_max_tracked_ips); !res) {
+                std::cerr << "[" << cfg.name << "] set_rate_limit_max_tracked_ips failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (!cfg.trusted_proxies.empty()) {
+            if (auto res = server->set_trusted_proxies(cfg.trusted_proxies); !res) {
+                std::cerr << "[" << cfg.name << "] set_trusted_proxies failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.access_log_mode != "off") {
+            const auto log_mode = (cfg.access_log_mode == "in_memory")
+                ? Heartstrings::AccessLogMode::InMemory
+                : Heartstrings::AccessLogMode::OnDisk;
+            const auto log_fmt = (cfg.log_format == "json")
+                ? Heartstrings::AccessLogFormat::Json
+                : Heartstrings::AccessLogFormat::Text;
+            const std::size_t mem_bytes = cfg.access_log_memory_bytes.value_or(
+                Heartstrings::InMemoryLogRing::default_capacity_bytes);
+            const std::filesystem::path log_file = (log_mode == Heartstrings::AccessLogMode::OnDisk)
+                ? resolve_path(config_dir, cfg.access_log_file.empty()
+                    ? std::filesystem::path("access.log")
+                    : cfg.access_log_file)
+                : std::filesystem::path{};
+            if (auto res = server->set_access_log(log_mode, log_fmt, mem_bytes, log_file); !res) {
+                std::cerr << "[" << cfg.name << "] set_access_log failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.security_headers) {
+            if (auto res = server->set_security_headers(*cfg.security_headers); !res) {
+                std::cerr << "[" << cfg.name << "] set_security_headers failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.hsts) {
+            if (auto res = server->set_hsts(*cfg.hsts, cfg.hsts_max_age.value_or(31536000)); !res) {
+                std::cerr << "[" << cfg.name << "] set_hsts failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.cache_control) {
+            if (auto res = server->set_cache_control(*cfg.cache_control); !res) {
+                std::cerr << "[" << cfg.name << "] set_cache_control failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.health_route) {
+            if (auto res = server->set_health_route(*cfg.health_route); !res) {
+                std::cerr << "[" << cfg.name << "] set_health_route failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.metrics_route) {
+            if (auto res = server->set_metrics_route(*cfg.metrics_route); !res) {
+                std::cerr << "[" << cfg.name << "] set_metrics_route failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (cfg.redirect_https_port) {
+            if (auto res = server->set_redirect_https_port(*cfg.redirect_https_port); !res) {
+                std::cerr << "[" << cfg.name << "] set_redirect_https_port failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (!cfg.error_page_404.empty()) {
+            if (auto res = server->set_error_page(404, resolve_path(config_dir, cfg.error_page_404)); !res) {
+                std::cerr << "[" << cfg.name << "] set_error_page(404) failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
+        if (!cfg.error_page_500.empty()) {
+            if (auto res = server->set_error_page(500, resolve_path(config_dir, cfg.error_page_500)); !res) {
+                std::cerr << "[" << cfg.name << "] set_error_page(500) failed: " << res.error() << "\n";
                 return 1;
             }
         }
@@ -276,11 +382,28 @@ int main(int argc, char* argv[]) {
             }
             return 1;
         }
-        g_servers.push_back(instance.server.get());
     }
 
+    g_shutdown_requested = 0;
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+
+    std::atomic<bool> shutdown_watcher_done{false};
+    std::jthread shutdown_watcher([&instances, &shutdown_watcher_done]() {
+        while (!shutdown_watcher_done.load(std::memory_order_acquire)) {
+            if (g_shutdown_requested != 0) {
+                for (auto& instance : instances) {
+                    instance.server->stop();
+                }
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    });
+
+    const ProjectVersionInfo version_info{};
+    std::cout << "Heartstrings HTTP Server " << version_info.version << " "
+              << version_info.minor_version << " (" << version_info.channel << ")\n";
 
     for (const auto& instance : instances) {
         std::cout << "[" << instance.config.name << "] listening ("
@@ -321,5 +444,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    shutdown_watcher_done.store(true, std::memory_order_release);
     return exit_code.load();
 }

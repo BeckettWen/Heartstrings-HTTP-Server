@@ -3,14 +3,18 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -33,9 +37,55 @@ extern "C" std::int32_t heartstrings_swift_prepare_file_response(
     std::uint32_t content_type_capacity);
 #endif
 
+namespace Heartstrings {
+
+inline std::string mime_type_for_path(const std::filesystem::path& file) {
+    std::string extension = file.extension().string();
+    for (char& character : extension) {
+        character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    }
+
+    static const std::unordered_map<std::string, std::string> types{
+        {".avif", "image/avif"},
+        {".css", "text/css; charset=utf-8"},
+        {".csv", "text/csv; charset=utf-8"},
+        {".gif", "image/gif"},
+        {".htm", "text/html; charset=utf-8"},
+        {".html", "text/html; charset=utf-8"},
+        {".ico", "image/x-icon"},
+        {".jpeg", "image/jpeg"},
+        {".jpg", "image/jpeg"},
+        {".js", "text/javascript; charset=utf-8"},
+        {".json", "application/json"},
+        {".map", "application/json"},
+        {".mjs", "text/javascript; charset=utf-8"},
+        {".mp3", "audio/mpeg"},
+        {".mp4", "video/mp4"},
+        {".ogg", "audio/ogg"},
+        {".otf", "font/otf"},
+        {".pdf", "application/pdf"},
+        {".png", "image/png"},
+        {".svg", "image/svg+xml"},
+        {".ttf", "font/ttf"},
+        {".txt", "text/plain; charset=utf-8"},
+        {".wasm", "application/wasm"},
+        {".wav", "audio/wav"},
+        {".webm", "video/webm"},
+        {".webp", "image/webp"},
+        {".woff", "font/woff"},
+        {".woff2", "font/woff2"},
+        {".xml", "application/xml; charset=utf-8"}
+    };
+    const auto found = types.find(extension);
+    return found == types.end() ? "application/octet-stream" : found->second;
+}
+
+} // namespace Heartstrings
+
 class StreamedFileBody {
 private:
     int descriptor_ = -1;
+    std::uint64_t offset_ = 0;
     std::uint64_t size_ = 0;
     std::string expected_name_;
 
@@ -45,14 +95,22 @@ private:
     }
 
 public:
-    StreamedFileBody(int descriptor, std::uint64_t size, std::string expected_name)
-        : descriptor_(descriptor), size_(size), expected_name_(std::move(expected_name)) {}
+    StreamedFileBody(
+        int descriptor,
+        std::uint64_t size,
+        std::string expected_name,
+        std::uint64_t offset = 0)
+        : descriptor_(descriptor),
+          offset_(offset),
+          size_(size),
+          expected_name_(std::move(expected_name)) {}
 
     StreamedFileBody(const StreamedFileBody&) = delete;
     StreamedFileBody& operator=(const StreamedFileBody&) = delete;
 
     StreamedFileBody(StreamedFileBody&& other) noexcept
         : descriptor_(std::exchange(other.descriptor_, -1)),
+          offset_(other.offset_),
           size_(other.size_),
           expected_name_(std::move(other.expected_name_)) {}
 
@@ -60,6 +118,7 @@ public:
         if (this == &other) return *this;
         close_descriptor();
         descriptor_ = std::exchange(other.descriptor_, -1);
+        offset_ = other.offset_;
         size_ = other.size_;
         expected_name_ = std::move(other.expected_name_);
         return *this;
@@ -68,6 +127,7 @@ public:
     ~StreamedFileBody() { close_descriptor(); }
 
     int descriptor() const noexcept { return descriptor_; }
+    std::uint64_t offset() const noexcept { return offset_; }
     std::uint64_t size() const noexcept { return size_; }
     const std::string& expected_name() const noexcept { return expected_name_; }
 };
@@ -150,6 +210,32 @@ private:
         return cand_it != canonical_candidate.end();
     }
 
+    static std::optional<std::string> percent_decode(std::string_view input) {
+        std::string decoded;
+        decoded.reserve(input.size());
+        auto hex_val = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        };
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            if (input[i] == '%') {
+                if (i + 2 >= input.size()) return std::nullopt;
+                const int hi = hex_val(input[i + 1]);
+                const int lo = hex_val(input[i + 2]);
+                if (hi < 0 || lo < 0) return std::nullopt;
+                const char ch = static_cast<char>((hi << 4) | lo);
+                if (ch == '\0' || ch == '/' || ch == '\\') return std::nullopt;
+                decoded.push_back(ch);
+                i += 2;
+            } else {
+                decoded.push_back(input[i]);
+            }
+        }
+        return decoded;
+    }
+
     static std::optional<FileEntry> resolve_from_directories(
         const std::vector<DirectoryEntry>& directories,
         std::string_view request_path) {
@@ -182,6 +268,9 @@ private:
 
         if (!best_match) return std::nullopt;
         if (!is_safe_relative_subpath(best_relative)) return std::nullopt;
+        auto decoded = percent_decode(best_relative);
+        if (!decoded || !is_safe_relative_subpath(*decoded)) return std::nullopt;
+        best_relative = std::move(*decoded);
 
         if (best_relative.empty() || best_relative.back() == '/') {
             best_relative += "index.html";
@@ -350,30 +439,136 @@ private:
     Routing routing_;
     mutable std::shared_mutex post_quantum_mutex_;
     std::shared_ptr<PostQuantumGateway> post_quantum_;
+    mutable std::shared_mutex config_mutex_;
+    std::string cache_control_;
+    std::unordered_map<int, std::filesystem::path> error_pages_;
 
-#if !defined(__APPLE__)
     static std::string content_type(const std::filesystem::path& file) {
-        std::string extension = file.extension().string();
-        for (char& character : extension) {
-            character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        return Heartstrings::mime_type_for_path(file);
+    }
+
+    static std::string make_etag(const struct stat& st) {
+        std::ostringstream oss;
+        oss << "\"" << std::hex
+            << static_cast<std::uint64_t>(st.st_mtime) << "-"
+            << static_cast<std::uint64_t>(st.st_size) << "-"
+            << static_cast<std::uint64_t>(st.st_ino) << "\"";
+        return oss.str();
+    }
+
+    static bool etag_matches(std::string_view if_none_match, std::string_view current_etag) {
+        std::size_t pos = 0;
+        while (pos <= if_none_match.size()) {
+            const std::size_t comma = if_none_match.find(',', pos);
+            std::string token = string_utils::trim_ows(
+                comma == std::string_view::npos
+                    ? if_none_match.substr(pos)
+                    : if_none_match.substr(pos, comma - pos));
+            if (token == "*") return true;
+            if (token.starts_with("W/") || token.starts_with("w/")) {
+                token = string_utils::trim_ows(std::string_view(token).substr(2));
+            }
+            if (token == current_etag) return true;
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1;
+        }
+        return false;
+    }
+
+    enum class RangeStatus { None, Valid, Invalid };
+    struct ByteRange {
+        RangeStatus status = RangeStatus::None;
+        std::uint64_t start = 0;
+        std::uint64_t end = 0;
+    };
+
+    static ByteRange parse_byte_range(std::string_view header, std::uint64_t file_size) {
+        const std::string trimmed = string_utils::trim_ows(header);
+        if (trimmed.empty()) return {};
+        if (!string_utils::to_lower(std::string_view(trimmed).substr(0, 6)).starts_with("bytes=")) {
+            return {};
+        }
+        const std::string_view spec = std::string_view(trimmed).substr(6);
+        if (spec.empty() || spec.find(',') != std::string_view::npos) {
+            return {}; // Multi-range falls back to full 200 per RFC 9110.
+        }
+        const std::size_t dash = spec.find('-');
+        if (dash == std::string_view::npos) {
+            return ByteRange{.status = RangeStatus::Invalid};
+        }
+        const std::string_view start_str = spec.substr(0, dash);
+        const std::string_view end_str = spec.substr(dash + 1);
+        if (file_size == 0) {
+            return ByteRange{.status = RangeStatus::Invalid};
+        }
+        auto parse_u64 = [](std::string_view s) -> std::optional<std::uint64_t> {
+            if (s.empty()) return std::nullopt;
+            std::uint64_t val = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+            if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
+            return val;
+        };
+
+        if (start_str.empty()) {
+            // Suffix range: bytes=-N
+            auto suffix = parse_u64(end_str);
+            if (!suffix || *suffix == 0) return ByteRange{.status = RangeStatus::Invalid};
+            const std::uint64_t length = std::min<std::uint64_t>(*suffix, file_size);
+            return ByteRange{
+                .status = RangeStatus::Valid,
+                .start = file_size - length,
+                .end = file_size - 1
+            };
         }
 
-        static const std::unordered_map<std::string, std::string> types{
-            {".css", "text/css; charset=utf-8"},
-            {".htm", "text/html; charset=utf-8"},
-            {".html", "text/html; charset=utf-8"},
-            {".js", "text/javascript; charset=utf-8"},
-            {".json", "application/json"},
-            {".jpg", "image/jpeg"},
-            {".jpeg", "image/jpeg"},
-            {".png", "image/png"},
-            {".svg", "image/svg+xml"},
-            {".txt", "text/plain; charset=utf-8"}
+        auto start = parse_u64(start_str);
+        if (!start || *start >= file_size) {
+            return ByteRange{.status = RangeStatus::Invalid};
+        }
+        if (end_str.empty()) {
+            return ByteRange{
+                .status = RangeStatus::Valid,
+                .start = *start,
+                .end = file_size - 1
+            };
+        }
+        auto end = parse_u64(end_str);
+        if (!end || *end < *start) {
+            return ByteRange{.status = RangeStatus::Invalid};
+        }
+        return ByteRange{
+            .status = RangeStatus::Valid,
+            .start = *start,
+            .end = std::min<std::uint64_t>(*end, file_size - 1)
         };
-        const auto found = types.find(extension);
-        return found == types.end() ? "application/octet-stream" : found->second;
     }
-#endif
+
+    httpresponse custom_or_default_error(
+        int status_code, std::string reason, std::string fallback_body) const {
+        std::filesystem::path custom_path;
+        {
+            std::shared_lock lock(config_mutex_);
+            if (const auto it = error_pages_.find(status_code); it != error_pages_.end()) {
+                custom_path = it->second;
+            }
+        }
+        if (!custom_path.empty()) {
+            std::ifstream in(custom_path, std::ios::binary);
+            if (in.is_open()) {
+                std::ostringstream buf;
+                buf << in.rdbuf();
+                if (!in.bad()) {
+                    return httpresponse{
+                        .statusCode = status_code,
+                        .statusReason = std::move(reason),
+                        .headers = {{"Content-Type", Heartstrings::mime_type_for_path(custom_path)}},
+                        .body = buf.str()
+                    };
+                }
+            }
+        }
+        return error_response(status_code, std::move(reason), std::move(fallback_body));
+    }
 
     static httpresponse error_response(int status_code, std::string reason, std::string body) {
         return httpresponse{
@@ -449,6 +644,25 @@ public:
         std::string route_prefix,
         std::filesystem::path directory) {
         return routing_.set_directory(std::move(host), std::move(route_prefix), std::move(directory));
+    }
+
+    void set_cache_control(std::string value) {
+        std::unique_lock lock(config_mutex_);
+        cache_control_ = std::move(value);
+    }
+
+    std::expected<void, std::string> set_error_page(int status_code, std::filesystem::path file) {
+        if (file.empty()) {
+            return std::unexpected<std::string>("Error page path cannot be empty");
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(file, ec) || ec) {
+            return std::unexpected<std::string>(
+                "Error page file does not exist: " + file.string());
+        }
+        std::unique_lock lock(config_mutex_);
+        error_pages_[status_code] = std::move(file);
+        return {};
     }
 
     std::expected<int, std::string> execute_script(
@@ -537,15 +751,53 @@ public:
 
         auto file_entry = routing_.retrieve_file(request);
         if (!file_entry) {
-            auto response = error_response(404, "Not Found", "Not Found");
+            auto response = custom_or_default_error(404, "Not Found", "Not Found");
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
 
         if (file_entry->expected_name != file_entry->path.filename().string()) {
-            auto response = error_response(404, "Not Found", "Linked file name is no longer available");
+            auto response = custom_or_default_error(404, "Not Found", "Linked file name is no longer available");
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
+        }
+
+        struct stat meta_stat{};
+        const bool has_meta_stat = (::stat(file_entry->path.c_str(), &meta_stat) == 0 && S_ISREG(meta_stat.st_mode));
+        std::string etag;
+        std::string last_modified;
+        std::string cache_control;
+        {
+            std::shared_lock lock(config_mutex_);
+            cache_control = cache_control_;
+        }
+        if (has_meta_stat) {
+            etag = make_etag(meta_stat);
+            last_modified = format_http_date(meta_stat.st_mtime);
+
+            bool not_modified = false;
+            if (const auto inm = request.headers.find("if-none-match");
+                inm != request.headers.end()) {
+                not_modified = etag_matches(inm->second, etag);
+            } else if (const auto ims = request.headers.find("if-modified-since");
+                       ims != request.headers.end()) {
+                not_modified = (string_utils::trim_ows(ims->second) == last_modified);
+            }
+            if (not_modified) {
+                httpresponse response{
+                    .statusCode = 304,
+                    .statusReason = "Not Modified",
+                    .headers = {
+                        {"ETag", std::move(etag)},
+                        {"Last-Modified", std::move(last_modified)}
+                    },
+                    .suppressBody = true
+                };
+                if (!cache_control.empty()) {
+                    response.headers["Cache-Control"] = std::move(cache_control);
+                }
+                return ApplicationResponse{.response = std::move(response)};
+            }
         }
 
         std::string response_content_type;
@@ -563,7 +815,7 @@ public:
         const int descriptor = opened_descriptor;
         if (open_result != 0) {
             if (open_result == 1 || open_result == 2) {
-                auto response = error_response(404, "Not Found", "Not Found");
+                auto response = custom_or_default_error(404, "Not Found", "Not Found");
                 response.suppressBody = request.method == "HEAD";
                 return ApplicationResponse{.response = std::move(response)};
             }
@@ -572,20 +824,23 @@ public:
                 : open_result == 3
                     ? "File could not be opened"
                     : "File response metadata could not be prepared";
-            auto response = error_response(500, "Internal Server Error", message);
+            auto response = custom_or_default_error(500, "Internal Server Error", message);
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
         response_content_type = content_type_buffer.data();
+        if (response_content_type == "application/octet-stream") {
+            response_content_type = content_type(file_entry->path);
+        }
 #else
         const int descriptor = ::open(file_entry->path.c_str(), O_RDONLY | O_CLOEXEC);
         if (descriptor == -1) {
             if (errno == ENOENT || errno == ENOTDIR) {
-                auto response = error_response(404, "Not Found", "Not Found");
+                auto response = custom_or_default_error(404, "Not Found", "Not Found");
                 response.suppressBody = request.method == "HEAD";
                 return ApplicationResponse{.response = std::move(response)};
             }
-            auto response = error_response(500, "Internal Server Error", "File could not be opened");
+            auto response = custom_or_default_error(500, "Internal Server Error", "File could not be opened");
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
@@ -593,13 +848,13 @@ public:
         struct stat file_status{};
         if (fstat(descriptor, &file_status) == -1) {
             ::close(descriptor);
-            auto response = error_response(500, "Internal Server Error", "File could not be inspected");
+            auto response = custom_or_default_error(500, "Internal Server Error", "File could not be inspected");
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
         if (!S_ISREG(file_status.st_mode) || file_status.st_size < 0) {
             ::close(descriptor);
-            auto response = error_response(404, "Not Found", "Not Found");
+            auto response = custom_or_default_error(404, "Not Found", "Not Found");
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
@@ -607,18 +862,61 @@ public:
         const auto file_size = static_cast<std::uint64_t>(file_status.st_size);
         response_content_type = content_type(file_entry->path);
 #endif
+        std::uint64_t stream_offset = 0;
+        std::uint64_t stream_length = file_size;
+        int status_code = 200;
+        std::string status_reason = "OK";
+        std::string content_range;
+
+        if (request.method == "GET") {
+            if (const auto range_hdr = request.headers.find("range");
+                range_hdr != request.headers.end()) {
+                const ByteRange parsed_range = parse_byte_range(range_hdr->second, file_size);
+                if (parsed_range.status == RangeStatus::Invalid) {
+                    if (descriptor >= 0) ::close(descriptor);
+                    httpresponse response{
+                        .statusCode = 416,
+                        .statusReason = "Range Not Satisfiable",
+                        .headers = {
+                            {"Content-Type", "text/plain; charset=utf-8"},
+                            {"Content-Range", "bytes */" + std::to_string(file_size)}
+                        },
+                        .body = "Range Not Satisfiable"
+                    };
+                    return ApplicationResponse{.response = std::move(response)};
+                }
+                if (parsed_range.status == RangeStatus::Valid) {
+                    status_code = 206;
+                    status_reason = "Partial Content";
+                    stream_offset = parsed_range.start;
+                    stream_length = parsed_range.end - parsed_range.start + 1;
+                    content_range = "bytes " + std::to_string(parsed_range.start) + "-" +
+                        std::to_string(parsed_range.end) + "/" + std::to_string(file_size);
+                }
+            }
+        }
+
         StreamedFileBody opened_file(
-            descriptor, file_size, std::move(file_entry->expected_name));
+            descriptor, stream_length, std::move(file_entry->expected_name), stream_offset);
         httpresponse response{
-            .statusCode = 200,
-            .statusReason = "OK",
-            .headers = {{"Content-Type", std::move(response_content_type)}},
+            .statusCode = status_code,
+            .statusReason = std::move(status_reason),
+            .headers = {
+                {"Content-Type", std::move(response_content_type)},
+                {"Accept-Ranges", "bytes"}
+            },
             .suppressBody = true,
-            .contentLength = file_size
+            .contentLength = stream_length
         };
+        if (!content_range.empty()) {
+            response.headers["Content-Range"] = std::move(content_range);
+        }
+        if (!etag.empty()) response.headers["ETag"] = std::move(etag);
+        if (!last_modified.empty()) response.headers["Last-Modified"] = std::move(last_modified);
+        if (!cache_control.empty()) response.headers["Cache-Control"] = std::move(cache_control);
 
         std::optional<StreamedFileBody> file;
-        if (request.method == "GET" && file_size > 0) {
+        if (request.method == "GET" && stream_length > 0) {
             file.emplace(std::move(opened_file));
         }
         return ApplicationResponse{

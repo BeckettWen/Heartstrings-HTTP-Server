@@ -312,3 +312,190 @@ config paths
     EXPECT_EQ((*resolved)[2].file_path, "/var/www/blog_assets");
     EXPECT_TRUE((*resolved)[2].is_directory);
 }
+
+TEST(ConfigParser, parsesOptionalTimeoutDirectivesAndDefaultsToUnset) {
+    const std::string with_timeouts = R"(
+config timed
+:: protocol=https
+:: port=8443
+:: domain=localhost
+:: tls_cert="cert.pem"
+:: tls_key="key.pem"
+:: request_timeout_ms=5000
+:: tls_handshake_timeout_ms=2500
+:: rules(
+    "@" => "index.html"
+)
+:: econfig
+)";
+
+    auto parsed = Heartstrings::ConfigParser::parse(with_timeouts);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    ASSERT_EQ(parsed->size(), 1U);
+    ASSERT_TRUE((*parsed)[0].request_timeout_ms.has_value());
+    EXPECT_EQ(*(*parsed)[0].request_timeout_ms, 5000U);
+    ASSERT_TRUE((*parsed)[0].tls_handshake_timeout_ms.has_value());
+    EXPECT_EQ(*(*parsed)[0].tls_handshake_timeout_ms, 2500U);
+
+    const std::string without_timeouts = R"(
+config defaults
+:: protocol=http
+:: port=8080
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+)";
+
+    auto parsed_defaults = Heartstrings::ConfigParser::parse(without_timeouts);
+    ASSERT_TRUE(parsed_defaults.has_value()) << parsed_defaults.error();
+    ASSERT_EQ(parsed_defaults->size(), 1U);
+    EXPECT_FALSE((*parsed_defaults)[0].request_timeout_ms.has_value());
+    EXPECT_FALSE((*parsed_defaults)[0].tls_handshake_timeout_ms.has_value());
+
+    const std::string zero_timeout = R"(
+config invalid_timeout
+:: protocol=http
+:: port=8080
+:: tls_handshake_timeout_ms=0
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+)";
+    auto rejected = Heartstrings::ConfigParser::parse(zero_timeout);
+    EXPECT_FALSE(rejected.has_value());
+}
+
+TEST(ConfigParser, parsesOptionalTier2DirectivesAndDefaultsToUnset) {
+    const std::string configured = R"(
+config prod
+:: protocol=http
+:: port=8080
+:: bind="127.0.0.1"
+:: memory_budget=134217728
+:: shutdown_timeout_ms=8000
+:: rate_limit=300
+:: rate_limit_window_s=60
+:: rate_limit_max_tracked_ips=10000
+:: trusted_proxies="127.0.0.1, ::1, 10.0.0.1"
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+)";
+
+    auto parsed = Heartstrings::ConfigParser::parse(configured);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    ASSERT_EQ(parsed->size(), 1U);
+    const auto& cfg = (*parsed)[0];
+    ASSERT_TRUE(cfg.bind_address.has_value());
+    EXPECT_EQ(*cfg.bind_address, "127.0.0.1");
+    ASSERT_TRUE(cfg.memory_budget.has_value());
+    EXPECT_EQ(*cfg.memory_budget, 134217728U);
+    ASSERT_TRUE(cfg.shutdown_timeout_ms.has_value());
+    EXPECT_EQ(*cfg.shutdown_timeout_ms, 8000U);
+    ASSERT_TRUE(cfg.rate_limit.has_value());
+    EXPECT_EQ(*cfg.rate_limit, 300U);
+    ASSERT_TRUE(cfg.rate_limit_window_s.has_value());
+    EXPECT_EQ(*cfg.rate_limit_window_s, 60U);
+    ASSERT_TRUE(cfg.rate_limit_max_tracked_ips.has_value());
+    EXPECT_EQ(*cfg.rate_limit_max_tracked_ips, 10000U);
+    ASSERT_EQ(cfg.trusted_proxies.size(), 3U);
+    EXPECT_EQ(cfg.trusted_proxies[0], "127.0.0.1");
+    EXPECT_EQ(cfg.trusted_proxies[1], "::1");
+    EXPECT_EQ(cfg.trusted_proxies[2], "10.0.0.1");
+
+    const std::string defaults = R"(
+config minimal
+:: port=8080
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+)";
+    auto parsed_defaults = Heartstrings::ConfigParser::parse(defaults);
+    ASSERT_TRUE(parsed_defaults.has_value()) << parsed_defaults.error();
+    const auto& def = (*parsed_defaults)[0];
+    EXPECT_FALSE(def.bind_address.has_value());
+    EXPECT_FALSE(def.shutdown_timeout_ms.has_value());
+    EXPECT_FALSE(def.rate_limit.has_value());
+    EXPECT_FALSE(def.rate_limit_window_s.has_value());
+    EXPECT_FALSE(def.rate_limit_max_tracked_ips.has_value());
+    EXPECT_TRUE(def.trusted_proxies.empty());
+}
+
+TEST(ConfigParser, parsesOptionalTier3DirectivesIncludingAccessLogModes) {
+    const std::string mem_cfg = R"(
+config mem_logged
+:: protocol=https
+:: port=8443
+:: tls_cert="cert.pem"
+:: tls_key="key.pem"
+:: access_log="In memory"
+:: access_log_memory_bytes=4096
+:: log_format=json
+:: security_headers=on
+:: hsts=on
+:: hsts_max_age=86400
+:: cache_control="public, max-age=3600"
+:: health_route="/healthz"
+:: metrics_route="/metrics"
+:: error_page_404="www/404.html"
+:: error_page_500="www/500.html"
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+config disk_logged
+:: protocol=http
+:: port=80
+:: access_log="On disk"
+:: access_log_file="logs/http.log"
+:: redirect_https_port=443
+:: econfig
+config off_logged
+:: protocol=http
+:: port=8081
+:: access_log="Off"
+:: rules(
+    "/" => "index.html"
+)
+:: econfig
+)";
+
+    auto parsed = Heartstrings::ConfigParser::parse(mem_cfg);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    ASSERT_EQ(parsed->size(), 3U);
+
+    const auto& c0 = (*parsed)[0];
+    EXPECT_EQ(c0.access_log_mode, "in_memory");
+    ASSERT_TRUE(c0.access_log_memory_bytes.has_value());
+    EXPECT_EQ(*c0.access_log_memory_bytes, 4096U);
+    EXPECT_EQ(c0.log_format, "json");
+    EXPECT_EQ(c0.security_headers, true);
+    EXPECT_EQ(c0.hsts, true);
+    EXPECT_EQ(c0.hsts_max_age, 86400U);
+    EXPECT_EQ(c0.cache_control, "public, max-age=3600");
+    EXPECT_EQ(c0.health_route, "/healthz");
+    EXPECT_EQ(c0.metrics_route, "/metrics");
+    EXPECT_EQ(c0.error_page_404, "www/404.html");
+    EXPECT_EQ(c0.error_page_500, "www/500.html");
+
+    const auto& c1 = (*parsed)[1];
+    EXPECT_EQ(c1.access_log_mode, "on_disk");
+    EXPECT_EQ(c1.access_log_file, "logs/http.log");
+    EXPECT_EQ(c1.redirect_https_port, 443);
+
+    const auto& c2 = (*parsed)[2];
+    EXPECT_EQ(c2.access_log_mode, "off");
+
+    const std::string bad_log = R"(
+config bad
+:: port=8080
+:: access_log="invalid_mode"
+:: rules( "/" => "index.html" )
+:: econfig
+)";
+    EXPECT_FALSE(Heartstrings::ConfigParser::parse(bad_log).has_value());
+}

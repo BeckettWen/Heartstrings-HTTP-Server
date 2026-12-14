@@ -16,7 +16,9 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <span>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -32,8 +34,10 @@
 
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
+#include "../Subsystems/AccessLogger.hpp"
 #include "../Subsystems/IPRateLimiter.hpp"
 #include "ApplicationHandler.hpp"
+#include "ConnectionMemoryBudget.hpp"
 
 struct TLSConfiguration {
     int port = 0;
@@ -50,12 +54,23 @@ private:
     static constexpr std::size_t file_transfer_chunk_size_ = 64 * 1024;
     static constexpr std::size_t default_maximum_connections_ = 128;
     static constexpr std::size_t default_memory_budget_ = 512 * 1024 * 1024;
+    static constexpr auto default_request_read_timeout_ = std::chrono::seconds(30);
+    static constexpr auto default_tls_handshake_timeout_ = std::chrono::seconds(10);
+    static constexpr auto default_shutdown_timeout_ = std::chrono::seconds(5);
     static constexpr auto keep_alive_idle_timeout_ = std::chrono::seconds(30);
 
+    struct ClientWorker {
+        std::shared_ptr<std::atomic<bool>> finished;
+        std::jthread thread;
+    };
+
     int requested_port_ = 0;
-    std::chrono::milliseconds request_read_timeout_ = std::chrono::seconds(30);
+    std::string bind_address_;
+    std::chrono::milliseconds request_read_timeout_ = default_request_read_timeout_;
+    std::chrono::milliseconds tls_handshake_timeout_ = default_tls_handshake_timeout_;
+    std::chrono::milliseconds shutdown_timeout_ = default_shutdown_timeout_;
     std::size_t maximum_connections_ = default_maximum_connections_;
-    std::size_t memory_budget_ = default_memory_budget_;
+    ConnectionMemoryBudget memory_budget_{default_memory_budget_};
     int bound_port_ = 0;
     int listener_socket_ = -1;
     int bound_tls_port_ = 0;
@@ -64,31 +79,84 @@ private:
     std::optional<TLSConfiguration> tls_configuration_;
     std::atomic<bool> stop_requested_ = false;
     std::atomic<std::size_t> active_connections_ = 0;
+    std::atomic<std::size_t> worker_thread_count_ = 0;
     bool started_ = false;
     bool run_finished_ = false;
     ApplicationHandler application_handler_;
     IPRateLimiter ip_rate_limiter_;
+    Heartstrings::AccessLogger access_logger_;
+    bool security_headers_enabled_ = true;
+    bool hsts_enabled_ = false;
+    std::uint64_t hsts_max_age_ = 31536000;
+    std::string health_route_;
+    std::string metrics_route_;
+    int redirect_https_port_ = 0;
+    std::atomic<std::uint64_t> total_requests_ = 0;
+    std::atomic<std::uint64_t> total_bytes_sent_ = 0;
+    std::atomic<std::uint64_t> total_rate_limited_ = 0;
+    std::atomic<std::uint64_t> status_2xx_ = 0;
+    std::atomic<std::uint64_t> status_3xx_ = 0;
+    std::atomic<std::uint64_t> status_4xx_ = 0;
+    std::atomic<std::uint64_t> status_5xx_ = 0;
+    std::unordered_set<std::string> trusted_proxies_;
     std::mutex clients_mutex_;
     std::unordered_set<int> active_sockets_;
-    std::vector<std::jthread> client_threads_;
+    std::vector<ClientWorker> client_threads_;
 
     static std::string socket_error(std::string_view operation) {
         return std::string(operation) + ": " +
             std::error_code(errno, std::generic_category()).message();
     }
 
-    static std::expected<int, std::string> create_listener(int port, int& actual_port) {
-        const int descriptor = ::socket(AF_INET, SOCK_STREAM, 0);
+    static std::string normalize_ip_address(std::string_view raw) {
+        std::string trimmed = string_utils::trim_ows(raw);
+        constexpr std::string_view ipv4_mapped_prefix = "::ffff:";
+        if (trimmed.size() > ipv4_mapped_prefix.size() &&
+            string_utils::to_lower(std::string_view(trimmed).substr(0, ipv4_mapped_prefix.size())) ==
+                ipv4_mapped_prefix) {
+            return trimmed.substr(ipv4_mapped_prefix.size());
+        }
+        return trimmed;
+    }
+
+    static std::string format_peer_address(const sockaddr_storage& storage) {
+        char ip_buffer[INET6_ADDRSTRLEN]{};
+        if (storage.ss_family == AF_INET) {
+            const auto& addr = reinterpret_cast<const sockaddr_in&>(storage);
+            if (inet_ntop(AF_INET, &addr.sin_addr, ip_buffer, sizeof(ip_buffer)) != nullptr) {
+                return ip_buffer;
+            }
+        } else if (storage.ss_family == AF_INET6) {
+            const auto& addr = reinterpret_cast<const sockaddr_in6&>(storage);
+            if (inet_ntop(AF_INET6, &addr.sin6_addr, ip_buffer, sizeof(ip_buffer)) != nullptr) {
+                return normalize_ip_address(ip_buffer);
+            }
+        }
+        return "unknown";
+    }
+
+    static std::expected<int, std::string> bind_listener_socket(
+        int family,
+        const sockaddr* address,
+        socklen_t address_length,
+        bool dual_stack,
+        int& actual_port) {
+        const int descriptor = ::socket(family, SOCK_STREAM, 0);
         if (descriptor == -1) return std::unexpected<std::string>(socket_error("socket"));
 
         int reuse_address = 1;
         (void)setsockopt(
             descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse_address, sizeof(reuse_address));
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_ANY);
-        address.sin_port = htons(static_cast<std::uint16_t>(port));
-        if (bind(descriptor, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == -1 ||
+        if (family == AF_INET6) {
+            int v6_only = dual_stack ? 0 : 1;
+            if (setsockopt(descriptor, IPPROTO_IPV6, IPV6_V6ONLY, &v6_only, sizeof(v6_only)) == -1) {
+                const std::string error = socket_error("setsockopt IPV6_V6ONLY");
+                close(descriptor);
+                return std::unexpected<std::string>(error);
+            }
+        }
+
+        if (bind(descriptor, address, address_length) == -1 ||
             listen(descriptor, SOMAXCONN) == -1) {
             const std::string error = socket_error("bind/listen");
             close(descriptor);
@@ -102,16 +170,65 @@ private:
             return std::unexpected<std::string>(error);
         }
 
-        sockaddr_in bound_address{};
-        socklen_t address_length = sizeof(bound_address);
+        sockaddr_storage bound_address{};
+        socklen_t bound_length = sizeof(bound_address);
         if (getsockname(
-                descriptor, reinterpret_cast<sockaddr*>(&bound_address), &address_length) == -1) {
+                descriptor, reinterpret_cast<sockaddr*>(&bound_address), &bound_length) == -1) {
             const std::string error = socket_error("getsockname");
             close(descriptor);
             return std::unexpected<std::string>(error);
         }
-        actual_port = ntohs(bound_address.sin_port);
+        if (bound_address.ss_family == AF_INET6) {
+            actual_port = ntohs(reinterpret_cast<const sockaddr_in6&>(bound_address).sin6_port);
+        } else {
+            actual_port = ntohs(reinterpret_cast<const sockaddr_in&>(bound_address).sin_port);
+        }
         return descriptor;
+    }
+
+    static std::expected<int, std::string> create_listener(
+        const std::string& bind_address, int port, int& actual_port) {
+        if (bind_address.empty()) {
+            sockaddr_in6 addr6{};
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_addr = in6addr_any;
+            addr6.sin6_port = htons(static_cast<std::uint16_t>(port));
+            if (auto v6 = bind_listener_socket(
+                    AF_INET6, reinterpret_cast<const sockaddr*>(&addr6), sizeof(addr6),
+                    true, actual_port)) {
+                return *v6;
+            }
+
+            sockaddr_in addr4{};
+            addr4.sin_family = AF_INET;
+            addr4.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr4.sin_port = htons(static_cast<std::uint16_t>(port));
+            return bind_listener_socket(
+                AF_INET, reinterpret_cast<const sockaddr*>(&addr4), sizeof(addr4),
+                false, actual_port);
+        }
+
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_NUMERICHOST | AI_PASSIVE;
+        const std::string port_str = std::to_string(port);
+        addrinfo* resolved = nullptr;
+        const int gai = getaddrinfo(bind_address.c_str(), port_str.c_str(), &hints, &resolved);
+        if (gai != 0 || resolved == nullptr) {
+            return std::unexpected<std::string>(
+                "Invalid bind address '" + bind_address + "': " + gai_strerror(gai));
+        }
+
+        const bool dual_stack = (bind_address == "::");
+        auto result = bind_listener_socket(
+            resolved->ai_family,
+            resolved->ai_addr,
+            static_cast<socklen_t>(resolved->ai_addrlen),
+            dual_stack,
+            actual_port);
+        freeaddrinfo(resolved);
+        return result;
     }
 
     static std::expected<SSL_CTX*, std::string> create_tls_context(
@@ -119,6 +236,10 @@ private:
         SSL_CTX* context = SSL_CTX_new(TLS_server_method());
         if (context == nullptr) {
             return std::unexpected<std::string>("Could not create TLS context");
+        }
+        if (SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
+            SSL_CTX_free(context);
+            return std::unexpected<std::string>("Could not set minimum TLS version");
         }
         if (SSL_CTX_use_certificate_chain_file(
                 context, configuration.certificate_chain_file.c_str()) != 1 ||
@@ -268,56 +389,234 @@ private:
         };
     }
 
+    std::string effective_client_ip(
+        const std::string& peer_ip, const HTTPRequest& request) const {
+        if (trusted_proxies_.contains(peer_ip)) {
+            if (const auto xff = request.headers.find("x-forwarded-for");
+                xff != request.headers.end()) {
+                const std::size_t comma = xff->second.find(',');
+                const std::string_view first = (comma == std::string::npos)
+                    ? std::string_view(xff->second)
+                    : std::string_view(xff->second).substr(0, comma);
+                const std::string candidate = normalize_ip_address(first);
+                if (!candidate.empty()) return candidate;
+            }
+        }
+        return peer_ip;
+    }
+
+    void apply_security_headers(httpresponse& response, bool use_tls) const {
+        if (security_headers_enabled_) {
+            response.headers.try_emplace("X-Content-Type-Options", "nosniff");
+            response.headers.try_emplace("X-Frame-Options", "SAMEORIGIN");
+            response.headers.try_emplace("Referrer-Policy", "strict-origin-when-cross-origin");
+        }
+        if (use_tls && hsts_enabled_) {
+            response.headers.try_emplace(
+                "Strict-Transport-Security", "max-age=" + std::to_string(hsts_max_age_));
+        }
+    }
+
+    void record_telemetry(
+        const std::string& client_ip,
+        const HTTPRequest& request,
+        int status_code,
+        std::uint64_t bytes_sent,
+        std::chrono::steady_clock::time_point started_at) {
+        total_requests_.fetch_add(1, std::memory_order_relaxed);
+        total_bytes_sent_.fetch_add(bytes_sent, std::memory_order_relaxed);
+        if (status_code >= 200 && status_code < 300) status_2xx_.fetch_add(1, std::memory_order_relaxed);
+        else if (status_code >= 300 && status_code < 400) status_3xx_.fetch_add(1, std::memory_order_relaxed);
+        else if (status_code >= 400 && status_code < 500) status_4xx_.fetch_add(1, std::memory_order_relaxed);
+        else if (status_code >= 500) status_5xx_.fetch_add(1, std::memory_order_relaxed);
+
+        if (access_logger_.mode() != Heartstrings::AccessLogMode::Off) {
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started_at).count();
+            std::string ua;
+            if (const auto it = request.headers.find("user-agent"); it != request.headers.end()) {
+                ua = it->second;
+            }
+            access_logger_.record(Heartstrings::AccessLogEntry{
+                .client_ip = client_ip,
+                .method = request.method,
+                .target = request.target,
+                .http_version = request.version,
+                .status_code = status_code,
+                .bytes_sent = bytes_sent,
+                .latency_ms = static_cast<double>(elapsed_us) / 1000.0,
+                .user_agent = std::move(ua)
+            });
+        }
+    }
+
+    std::string build_metrics_payload() const {
+        std::ostringstream oss;
+        oss << "# TYPE heartstrings_active_connections gauge\n"
+            << "heartstrings_active_connections " << active_connections_.load(std::memory_order_relaxed) << "\n"
+            << "# TYPE heartstrings_requests_total counter\n"
+            << "heartstrings_requests_total " << total_requests_.load(std::memory_order_relaxed) << "\n"
+            << "# TYPE heartstrings_bytes_sent_total counter\n"
+            << "heartstrings_bytes_sent_total " << total_bytes_sent_.load(std::memory_order_relaxed) << "\n"
+            << "# TYPE heartstrings_rate_limited_total counter\n"
+            << "heartstrings_rate_limited_total " << total_rate_limited_.load(std::memory_order_relaxed) << "\n"
+            << "# TYPE heartstrings_responses_total counter\n"
+            << "heartstrings_responses_total{class=\"2xx\"} " << status_2xx_.load(std::memory_order_relaxed) << "\n"
+            << "heartstrings_responses_total{class=\"3xx\"} " << status_3xx_.load(std::memory_order_relaxed) << "\n"
+            << "heartstrings_responses_total{class=\"4xx\"} " << status_4xx_.load(std::memory_order_relaxed) << "\n"
+            << "heartstrings_responses_total{class=\"5xx\"} " << status_5xx_.load(std::memory_order_relaxed) << "\n";
+        return oss.str();
+    }
+
+    static std::string strip_host_port(std::string_view raw_host) {
+        std::string trimmed = string_utils::trim_ows(raw_host);
+        if (trimmed.empty()) return "localhost";
+        if (trimmed.front() == '[') {
+            const std::size_t close = trimmed.find(']');
+            return close == std::string::npos ? trimmed : trimmed.substr(0, close + 1);
+        }
+        const std::size_t colon = trimmed.find(':');
+        return colon == std::string::npos ? trimmed : trimmed.substr(0, colon);
+    }
+
+    bool send_simple_response(
+        int descriptor,
+        SSL* session,
+        bool use_tls,
+        const std::string& client_ip,
+        const HTTPRequest& request,
+        httpresponse response,
+        bool close_after_response,
+        std::chrono::steady_clock::time_point started_at) {
+        response.httpVersion = request.version;
+        response.headers.insert_or_assign(
+            "Connection", close_after_response ? "close" : "keep-alive");
+        apply_security_headers(response, use_tls);
+        httpSerializer serializer;
+        if (!serializer.Serialize(response)) return false;
+        const auto bytes = serializer.ReturnSerializedResult();
+        const bool ok = send_all(descriptor, session, bytes.data(), bytes.size());
+        record_telemetry(
+            client_ip, request, response.statusCode,
+            response.suppressBody ? 0 : response.body.size(), started_at);
+        return ok;
+    }
+
     bool send_application_response(
         int descriptor,
         SSL* session,
+        bool use_tls,
         const std::string& ip_address,
         const HTTPRequest& request,
         bool close_after_response) {
-        if (!ip_rate_limiter_.reserve(ip_address)) {
+        const auto started_at = std::chrono::steady_clock::now();
+        const std::string rate_limit_ip = effective_client_ip(ip_address, request);
+        const std::string_view req_path = [&]() {
+            const std::size_t q = request.target.find('?');
+            return q == std::string::npos
+                ? std::string_view(request.target)
+                : std::string_view(request.target).substr(0, q);
+        }();
+
+        if (!health_route_.empty() && req_path == health_route_ &&
+            (request.method == "GET" || request.method == "HEAD")) {
+            httpresponse response{
+                .statusCode = 200,
+                .statusReason = "OK",
+                .headers = {
+                    {"Content-Type", "application/json"},
+                    {"Cache-Control", "no-store"}
+                },
+                .body = "{\"status\":\"ok\"}",
+                .suppressBody = request.method == "HEAD"
+            };
+            return send_simple_response(
+                descriptor, session, use_tls, rate_limit_ip, request,
+                std::move(response), close_after_response, started_at);
+        }
+
+        if (!metrics_route_.empty() && req_path == metrics_route_ &&
+            (request.method == "GET" || request.method == "HEAD")) {
+            httpresponse response{
+                .statusCode = 200,
+                .statusReason = "OK",
+                .headers = {
+                    {"Content-Type", "text/plain; version=0.0.4; charset=utf-8"},
+                    {"Cache-Control", "no-store"}
+                },
+                .body = build_metrics_payload(),
+                .suppressBody = request.method == "HEAD"
+            };
+            return send_simple_response(
+                descriptor, session, use_tls, rate_limit_ip, request,
+                std::move(response), close_after_response, started_at);
+        }
+
+        if (!use_tls && redirect_https_port_ > 0) {
+            std::string host = "localhost";
+            if (const auto it = request.headers.find("host"); it != request.headers.end()) {
+                host = strip_host_port(it->second);
+            }
+            std::string location = "https://" + host;
+            if (redirect_https_port_ != 443) {
+                location += ":" + std::to_string(redirect_https_port_);
+            }
+            location += request.target;
+            httpresponse response{
+                .statusCode = 308,
+                .statusReason = "Permanent Redirect",
+                .headers = {
+                    {"Location", std::move(location)},
+                    {"Content-Type", "text/plain; charset=utf-8"}
+                },
+                .body = "Permanent Redirect",
+                .suppressBody = request.method == "HEAD"
+            };
+            return send_simple_response(
+                descriptor, session, use_tls, rate_limit_ip, request,
+                std::move(response), close_after_response, started_at);
+        }
+
+        if (!ip_rate_limiter_.reserve(rate_limit_ip)) {
+            total_rate_limited_.fetch_add(1, std::memory_order_relaxed);
             httpresponse response{
                 .statusCode = 429,
                 .statusReason = "Too Many Requests",
                 .headers = {
                     {"Content-Type", "text/plain; charset=utf-8"},
-                    {"Retry-After", "15"}
+                    {"Retry-After", std::to_string(ip_rate_limiter_.window_duration_value().count())}
                 },
                 .body = "Too Many Requests"
             };
-            response.httpVersion = request.version;
-            response.headers.insert_or_assign(
-                "Connection", close_after_response ? "close" : "keep-alive");
-            httpSerializer serializer;
-            if (!serializer.Serialize(response)) return false;
-            const auto response_bytes = serializer.ReturnSerializedResult();
-            return send_all(descriptor, session, response_bytes.data(), response_bytes.size());
+            return send_simple_response(
+                descriptor, session, use_tls, rate_limit_ip, request,
+                std::move(response), close_after_response, started_at);
         }
 
+        const std::size_t budget_limit = memory_budget_.limit();
         if (request.method == "POST" && application_handler_.is_post_quantum_request(request) &&
-            (memory_budget_ < 10 * 1024 * 1024 ||
-             request.body.size() > memory_budget_ - 10 * 1024 * 1024)) {
-            ip_rate_limiter_.release_reservation(ip_address);
+            (budget_limit < 10 * 1024 * 1024 ||
+             request.body.size() > budget_limit - 10 * 1024 * 1024)) {
+            ip_rate_limiter_.release_reservation(rate_limit_ip);
             httpresponse response{
                 .statusCode = 503,
                 .statusReason = "Service Unavailable",
                 .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                .body = "Memory budget exhausted",
-                .httpVersion = request.version
+                .body = "Memory budget exhausted"
             };
-            response.headers["Connection"] = close_after_response ? "close" : "keep-alive";
-            httpSerializer serializer;
-            if (!serializer.Serialize(response)) return false;
-            const auto bytes = serializer.ReturnSerializedResult();
-            return send_all(descriptor, session, bytes.data(), bytes.size());
+            return send_simple_response(
+                descriptor, session, use_tls, rate_limit_ip, request,
+                std::move(response), close_after_response, started_at);
         }
         ApplicationResponse application_response = application_handler_.handle(request);
         httpresponse response = std::move(application_response.response);
         if (!IPRateLimiter::is_success_status(response.statusCode)) {
-            ip_rate_limiter_.release_reservation(ip_address);
+            ip_rate_limiter_.release_reservation(rate_limit_ip);
         }
         response.httpVersion = request.version;
         response.headers.insert_or_assign(
             "Connection", close_after_response ? "close" : "keep-alive");
+        apply_security_headers(response, use_tls);
         httpSerializer serializer;
         if (!serializer.Serialize(response)) return false;
         const auto response_bytes = serializer.ReturnSerializedResult();
@@ -325,7 +624,12 @@ private:
             return false;
         }
 
-        if (!application_response.file) return true;
+        if (!application_response.file) {
+            record_telemetry(
+                rate_limit_ip, request, response.statusCode,
+                response.suppressBody ? 0 : response.body.size(), started_at);
+            return true;
+        }
         std::array<std::uint8_t, file_transfer_chunk_size_> chunk{};
         std::uint64_t file_offset = 0;
         const StreamedFileBody& file = *application_response.file;
@@ -335,7 +639,10 @@ private:
             ssize_t bytes_read;
             do {
                 bytes_read = pread(
-                    file.descriptor(), chunk.data(), amount, static_cast<off_t>(file_offset));
+                    file.descriptor(),
+                    chunk.data(),
+                    amount,
+                    static_cast<off_t>(file.offset() + file_offset));
             } while (bytes_read == -1 && errno == EINTR);
             if (bytes_read <= 0 ||
                 !send_all(descriptor, session, chunk.data(), static_cast<std::size_t>(bytes_read))) {
@@ -343,7 +650,62 @@ private:
             }
             file_offset += static_cast<std::uint64_t>(bytes_read);
         }
+        record_telemetry(rate_limit_ip, request, response.statusCode, file_offset, started_at);
         return true;
+    }
+
+    bool complete_tls_handshake(int descriptor, SSL* session) {
+        const int original_flags = fcntl(descriptor, F_GETFL, 0);
+        if (original_flags == -1 ||
+            fcntl(descriptor, F_SETFL, original_flags | O_NONBLOCK) == -1) {
+            return false;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + tls_handshake_timeout_;
+        bool handshake_ok = false;
+
+        while (!stop_requested_.load()) {
+            const int result = SSL_accept(session);
+            if (result == 1) {
+                handshake_ok = true;
+                break;
+            }
+            const int ssl_error = SSL_get_error(session, result);
+            if (ssl_error != SSL_ERROR_WANT_READ && ssl_error != SSL_ERROR_WANT_WRITE) {
+                break;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                break;
+            }
+            const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            const int wait_ms = static_cast<int>(
+                std::clamp<long long>(remaining_ms, 1, 100));
+            const short events = (ssl_error == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+            pollfd pfd{descriptor, events, 0};
+            const int poll_res = ::poll(&pfd, 1, wait_ms);
+            if (poll_res < 0 && errno != EINTR) {
+                break;
+            }
+            if (poll_res > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                break;
+            }
+        }
+
+        if (handshake_ok &&
+            fcntl(descriptor, F_SETFL, original_flags & ~O_NONBLOCK) == -1) {
+            return false;
+        }
+        return handshake_ok;
+    }
+
+    void reap_finished_threads() {
+        std::erase_if(client_threads_, [](const ClientWorker& worker) {
+            return worker.finished->load(std::memory_order_acquire);
+        });
+        worker_thread_count_.store(client_threads_.size(), std::memory_order_relaxed);
     }
 
     void serve_client(int descriptor, bool use_tls, const std::string& ip_address) {
@@ -351,7 +713,7 @@ private:
         if (use_tls) {
             session = SSL_new(tls_context_);
             if (session == nullptr || SSL_set_fd(session, descriptor) != 1 ||
-                SSL_accept(session) != 1) {
+                !complete_tls_handshake(descriptor, session)) {
                 if (session != nullptr) SSL_free(session);
                 close(descriptor);
                 forget_client(descriptor);
@@ -365,13 +727,59 @@ private:
         timeval send_timeout{1, 0};
         (void)setsockopt(
             descriptor, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+        ConnectionMemoryBudget::Lease memory_lease = memory_budget_.register_connection();
         std::vector<std::uint8_t> request_bytes;
+        std::size_t scanned_for_header_end = 0;
+        std::optional<std::size_t> header_end;
+        std::optional<std::size_t> expected_request_bytes;
         std::optional<std::chrono::steady_clock::time_point> request_started;
         auto last_activity = std::chrono::steady_clock::now();
         std::array<std::uint8_t, 8192> read_buffer{};
         bool should_close = false;
 
-        while (!should_close && !stop_requested_.load()) {
+        auto peek_content_length_total = [](
+            std::span<const std::uint8_t> buf, std::size_t hdr_end) -> std::optional<std::size_t> {
+            std::string_view headers(
+                reinterpret_cast<const char*>(buf.data()), hdr_end);
+            std::size_t pos = headers.find("\r\n");
+            if (pos == std::string_view::npos) return std::nullopt;
+            pos += 2;
+            std::optional<std::size_t> content_length;
+            while (pos < hdr_end) {
+                const std::size_t line_end = headers.find("\r\n", pos);
+                if (line_end == std::string_view::npos || line_end == pos) break;
+                const std::string_view line = headers.substr(pos, line_end - pos);
+                pos = line_end + 2;
+                const std::size_t colon = line.find(':');
+                if (colon == std::string_view::npos) continue;
+                const std::string name = string_utils::to_lower(line.substr(0, colon));
+                if (name == "transfer-encoding") {
+                    return std::nullopt; // Let full parser handle chunked framing.
+                }
+                if (name == "content-length") {
+                    const std::string val = string_utils::trim_ows(line.substr(colon + 1));
+                    std::size_t len = 0;
+                    const auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), len);
+                    if (ec != std::errc{} || end != val.data() + val.size()) {
+                        return std::nullopt; // Let full parser reject malformed Content-Length.
+                    }
+                    if (content_length && *content_length != len) {
+                        return std::nullopt; // Let full parser reject conflicting values.
+                    }
+                    content_length = len;
+                }
+            }
+            if (!content_length) return hdr_end;
+            if (*content_length > maximum_request_size_ || hdr_end > maximum_request_size_ - *content_length) {
+                return std::nullopt; // Let full parser emit 413 immediately.
+            }
+            return hdr_end + *content_length;
+        };
+
+        while (!should_close) {
+            if (stop_requested_.load() && request_bytes.empty()) {
+                break;
+            }
             if (!request_bytes.empty() && request_started &&
                 std::chrono::steady_clock::now() - *request_started >= request_read_timeout_) {
                 httpresponse timeout_response{
@@ -395,35 +803,55 @@ private:
             }
 
             if (!request_bytes.empty()) {
-                HTTPParser parser(request_bytes);
-                auto parsed = parser.parse();
-                if (parsed) {
-                    const std::size_t consumed = parser.bytesConsumed();
-                    const bool close_after_response = !request_allows_keep_alive(*parsed);
-                    if (!send_application_response(
-                            descriptor, session, ip_address, *parsed, close_after_response)) {
+                if (!header_end) {
+                    header_end = HTTPParser::find_header_end(request_bytes, scanned_for_header_end);
+                    scanned_for_header_end = request_bytes.size();
+                    if (header_end) {
+                        expected_request_bytes = peek_content_length_total(request_bytes, *header_end);
+                    }
+                }
+
+                const bool ready_to_parse =
+                    (!header_end && request_bytes.size() > HTTPParser::default_maximum_header_size) ||
+                    (header_end &&
+                     (!expected_request_bytes || request_bytes.size() >= *expected_request_bytes));
+
+                if (ready_to_parse) {
+                    HTTPParser parser{std::span<const std::uint8_t>(request_bytes)};
+                    auto parsed = parser.parse();
+                    if (parsed) {
+                        const std::size_t consumed = parser.bytesConsumed();
+                        const bool close_after_response =
+                            stop_requested_.load() || !request_allows_keep_alive(*parsed);
+                        if (!send_application_response(
+                                descriptor, session, use_tls, ip_address, *parsed, close_after_response)) {
+                            break;
+                        }
+                        request_bytes.erase(
+                            request_bytes.begin(),
+                            request_bytes.begin() + static_cast<std::ptrdiff_t>(consumed));
+                        memory_lease.release(consumed);
+                        scanned_for_header_end = 0;
+                        header_end.reset();
+                        expected_request_bytes.reset();
+                        request_started = request_bytes.empty()
+                            ? std::nullopt
+                            : std::optional(std::chrono::steady_clock::now());
+                        last_activity = std::chrono::steady_clock::now();
+                        should_close = close_after_response;
+                        continue;
+                    }
+                    if (parsed.error() != HTTPParserError::UnexpectedEOF) {
+                        httpresponse response = parser_error_response(parsed.error());
+                        response.headers["Connection"] = "close";
+                        httpSerializer serializer;
+                        if (serializer.Serialize(response)) {
+                            const auto response_bytes = serializer.ReturnSerializedResult();
+                            (void)send_all(
+                                descriptor, session, response_bytes.data(), response_bytes.size());
+                        }
                         break;
                     }
-                    request_bytes.erase(
-                        request_bytes.begin(),
-                        request_bytes.begin() + static_cast<std::ptrdiff_t>(consumed));
-                    request_started = request_bytes.empty()
-                        ? std::nullopt
-                        : std::optional(std::chrono::steady_clock::now());
-                    last_activity = std::chrono::steady_clock::now();
-                    should_close = close_after_response;
-                    continue;
-                }
-                if (parsed.error() != HTTPParserError::UnexpectedEOF) {
-                    httpresponse response = parser_error_response(parsed.error());
-                    response.headers["Connection"] = "close";
-                    httpSerializer serializer;
-                    if (serializer.Serialize(response)) {
-                        const auto response_bytes = serializer.ReturnSerializedResult();
-                        (void)send_all(
-                            descriptor, session, response_bytes.data(), response_bytes.size());
-                    }
-                    break;
                 }
             }
 
@@ -431,19 +859,18 @@ private:
                 descriptor, session, read_buffer.data(), read_buffer.size());
             if (bytes_read > 0) {
                 if (request_bytes.empty()) request_started = std::chrono::steady_clock::now();
-                request_bytes.insert(
-                    request_bytes.end(), read_buffer.begin(),
-                    read_buffer.begin() + bytes_read);
-                last_activity = std::chrono::steady_clock::now();
-                if (request_bytes.size() > maximum_request_size_ ||
-                    request_bytes.size() > memory_budget_) {
+                const auto read_count = static_cast<std::size_t>(bytes_read);
+                const bool exceeds_request_limit =
+                    request_bytes.size() + read_count > maximum_request_size_;
+                const bool reserved = !exceeds_request_limit && memory_lease.try_reserve(read_count);
+                if (exceeds_request_limit || !reserved) {
                     httpresponse response{
-                        .statusCode = request_bytes.size() > maximum_request_size_ ? 413 : 503,
-                        .statusReason = request_bytes.size() > maximum_request_size_
+                        .statusCode = exceeds_request_limit ? 413 : 503,
+                        .statusReason = exceeds_request_limit
                             ? "Payload Too Large"
                             : "Service Unavailable",
                         .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                        .body = request_bytes.size() > maximum_request_size_
+                        .body = exceeds_request_limit
                             ? "Payload Too Large"
                             : "Memory budget exhausted"
                     };
@@ -456,6 +883,10 @@ private:
                     }
                     break;
                 }
+                request_bytes.insert(
+                    request_bytes.end(), read_buffer.begin(),
+                    read_buffer.begin() + bytes_read);
+                last_activity = std::chrono::steady_clock::now();
                 continue;
             }
             if (bytes_read == 0) break;
@@ -482,7 +913,7 @@ private:
 
     void accept_clients(int listener, bool use_tls) {
         while (!stop_requested_.load()) {
-            sockaddr_in client_address{};
+            sockaddr_storage client_address{};
             socklen_t address_length = sizeof(client_address);
             const int descriptor = accept(
                 listener, reinterpret_cast<sockaddr*>(&client_address), &address_length);
@@ -492,13 +923,18 @@ private:
                 return;
             }
             // Some POSIX systems inherit the listener's non-blocking flag.
-            // Client threads and SSL_accept expect blocking sockets.
+            // Client threads expect blocking sockets after the TLS handshake.
             const int client_flags = fcntl(descriptor, F_GETFL, 0);
             if (client_flags == -1 ||
                 fcntl(descriptor, F_SETFL, client_flags & ~O_NONBLOCK) == -1) {
                 close(descriptor);
                 continue;
             }
+#if defined(SO_NOSIGPIPE)
+            int no_sigpipe = 1;
+            (void)setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+#endif
+            reap_finished_threads();
             const std::size_t active = active_connections_.fetch_add(1);
             if (active >= maximum_connections_) {
                 active_connections_.fetch_sub(1);
@@ -509,19 +945,25 @@ private:
                 std::lock_guard lock(clients_mutex_);
                 active_sockets_.insert(descriptor);
             }
-            char ip_buffer[INET_ADDRSTRLEN]{};
-            std::string ip_address = "unknown";
-            if (inet_ntop(AF_INET, &client_address.sin_addr, ip_buffer, sizeof(ip_buffer)) != nullptr) {
-                ip_address = ip_buffer;
-            }
-            client_threads_.emplace_back(
-                [this, descriptor, use_tls, ip_address] {
+            const std::string ip_address = format_peer_address(client_address);
+            auto finished = std::make_shared<std::atomic<bool>>(false);
+            client_threads_.push_back(ClientWorker{
+                .finished = finished,
+                .thread = std::jthread([this, descriptor, use_tls, ip_address, finished] {
+                    struct FinishGuard {
+                        std::shared_ptr<std::atomic<bool>> flag;
+                        ~FinishGuard() { flag->store(true, std::memory_order_release); }
+                    } guard{finished};
                     serve_client(descriptor, use_tls, ip_address);
-                });
+                })
+            });
+            worker_thread_count_.store(client_threads_.size(), std::memory_order_relaxed);
         }
     }
 
 public:
+    static constexpr int disabled_port = -1;
+
     explicit socket_native(int port) : requested_port_(port) {}
 
     socket_native(int port, std::chrono::milliseconds request_read_timeout)
@@ -580,10 +1022,163 @@ public:
         if (started_) {
             return std::unexpected<std::string>("Memory budget must be configured before start()");
         }
-        if (bytes == 0) {
+        if (bytes == 0 || !memory_budget_.set_limit(bytes)) {
             return std::unexpected<std::string>("Memory budget must be greater than zero");
         }
-        memory_budget_ = bytes;
+        return {};
+    }
+
+    std::expected<void, std::string> set_bind_address(std::string address) {
+        if (started_) {
+            return std::unexpected<std::string>("Bind address must be configured before start()");
+        }
+        bind_address_ = std::move(address);
+        return {};
+    }
+
+    std::expected<void, std::string> set_shutdown_timeout(std::chrono::milliseconds timeout) {
+        if (started_) {
+            return std::unexpected<std::string>("Shutdown timeout must be configured before start()");
+        }
+        if (timeout <= std::chrono::milliseconds::zero()) {
+            return std::unexpected<std::string>("Shutdown timeout must be greater than zero");
+        }
+        shutdown_timeout_ = timeout;
+        return {};
+    }
+
+    std::expected<void, std::string> set_rate_limit(std::size_t limit) {
+        if (started_) {
+            return std::unexpected<std::string>("Rate limit must be configured before start()");
+        }
+        return ip_rate_limiter_.set_rate_limit(limit);
+    }
+
+    std::expected<void, std::string> set_rate_limit_window(std::chrono::seconds window) {
+        if (started_) {
+            return std::unexpected<std::string>("Rate limit window must be configured before start()");
+        }
+        return ip_rate_limiter_.set_window_duration(window);
+    }
+
+    std::expected<void, std::string> set_rate_limit_max_tracked_ips(std::size_t max_ips) {
+        if (started_) {
+            return std::unexpected<std::string>("Rate limit max tracked IPs must be configured before start()");
+        }
+        return ip_rate_limiter_.set_max_tracked_ips(max_ips);
+    }
+
+    std::expected<void, std::string> set_trusted_proxies(const std::vector<std::string>& proxies) {
+        if (started_) {
+            return std::unexpected<std::string>("Trusted proxies must be configured before start()");
+        }
+        trusted_proxies_.clear();
+        for (const auto& proxy : proxies) {
+            const std::string normalized = normalize_ip_address(proxy);
+            if (!normalized.empty()) trusted_proxies_.insert(normalized);
+        }
+        return {};
+    }
+
+    std::expected<void, std::string> set_access_log(
+        Heartstrings::AccessLogMode mode,
+        Heartstrings::AccessLogFormat format = Heartstrings::AccessLogFormat::Text,
+        std::size_t memory_bytes = Heartstrings::InMemoryLogRing::default_capacity_bytes,
+        std::filesystem::path file_path = {}) {
+        if (started_) {
+            return std::unexpected<std::string>("Access log must be configured before start()");
+        }
+        return access_logger_.configure(mode, format, memory_bytes, std::move(file_path));
+    }
+
+    std::vector<std::string> snapshot_in_memory_logs() const {
+        return access_logger_.snapshot_in_memory();
+    }
+
+    std::expected<void, std::string> set_security_headers(bool enabled) {
+        if (started_) {
+            return std::unexpected<std::string>("Security headers must be configured before start()");
+        }
+        security_headers_enabled_ = enabled;
+        return {};
+    }
+
+    std::expected<void, std::string> set_hsts(bool enabled, std::uint64_t max_age = 31536000) {
+        if (started_) {
+            return std::unexpected<std::string>("HSTS must be configured before start()");
+        }
+        hsts_enabled_ = enabled;
+        hsts_max_age_ = max_age;
+        return {};
+    }
+
+    std::expected<void, std::string> set_cache_control(std::string value) {
+        if (started_) {
+            return std::unexpected<std::string>("Cache-Control must be configured before start()");
+        }
+        application_handler_.set_cache_control(std::move(value));
+        return {};
+    }
+
+    std::expected<void, std::string> set_error_page(int status_code, std::filesystem::path file) {
+        if (started_) {
+            return std::unexpected<std::string>("Error pages must be configured before start()");
+        }
+        return application_handler_.set_error_page(status_code, std::move(file));
+    }
+
+    std::expected<void, std::string> set_health_route(std::string route) {
+        if (started_) {
+            return std::unexpected<std::string>("Health route must be configured before start()");
+        }
+        if (!route.empty() && route.front() != '/') {
+            return std::unexpected<std::string>("Health route must start with '/'");
+        }
+        health_route_ = std::move(route);
+        return {};
+    }
+
+    std::expected<void, std::string> set_metrics_route(std::string route) {
+        if (started_) {
+            return std::unexpected<std::string>("Metrics route must be configured before start()");
+        }
+        if (!route.empty() && route.front() != '/') {
+            return std::unexpected<std::string>("Metrics route must start with '/'");
+        }
+        metrics_route_ = std::move(route);
+        return {};
+    }
+
+    std::expected<void, std::string> set_redirect_https_port(int port) {
+        if (started_) {
+            return std::unexpected<std::string>("HTTPS redirect port must be configured before start()");
+        }
+        if (port < 0 || port > 65535) {
+            return std::unexpected<std::string>("HTTPS redirect port must be between 0 and 65535");
+        }
+        redirect_https_port_ = port;
+        return {};
+    }
+
+    std::expected<void, std::string> set_request_read_timeout(std::chrono::milliseconds timeout) {
+        if (started_) {
+            return std::unexpected<std::string>("Request read timeout must be configured before start()");
+        }
+        if (timeout <= std::chrono::milliseconds::zero()) {
+            return std::unexpected<std::string>("Request read timeout must be greater than zero");
+        }
+        request_read_timeout_ = timeout;
+        return {};
+    }
+
+    std::expected<void, std::string> set_tls_handshake_timeout(std::chrono::milliseconds timeout) {
+        if (started_) {
+            return std::unexpected<std::string>("TLS handshake timeout must be configured before start()");
+        }
+        if (timeout <= std::chrono::milliseconds::zero()) {
+            return std::unexpected<std::string>("TLS handshake timeout must be greater than zero");
+        }
+        tls_handshake_timeout_ = timeout;
         return {};
     }
 
@@ -616,11 +1211,19 @@ public:
 
     std::expected<void, std::string> start() {
         if (started_) return std::unexpected<std::string>("Server has already been started");
-        if (requested_port_ < 0 || requested_port_ > 65535) {
+        if (requested_port_ != disabled_port &&
+            (requested_port_ < 0 || requested_port_ > 65535)) {
             return std::unexpected<std::string>("Port must be between 0 and 65535");
+        }
+        if (requested_port_ == disabled_port && !tls_configuration_) {
+            return std::unexpected<std::string>(
+                "HTTP listener is disabled and TLS is not configured");
         }
         if (request_read_timeout_ <= std::chrono::milliseconds::zero()) {
             return std::unexpected<std::string>("Request read timeout must be greater than zero");
+        }
+        if (tls_handshake_timeout_ <= std::chrono::milliseconds::zero()) {
+            return std::unexpected<std::string>("TLS handshake timeout must be greater than zero");
         }
 
         if (tls_configuration_) {
@@ -628,21 +1231,25 @@ public:
             if (!context) return std::unexpected<std::string>(context.error());
             tls_context_ = *context;
         }
-        auto http_listener = create_listener(requested_port_, bound_port_);
-        if (!http_listener) {
-            if (tls_context_ != nullptr) {
-                SSL_CTX_free(tls_context_);
-                tls_context_ = nullptr;
+        if (requested_port_ >= 0) {
+            auto http_listener = create_listener(bind_address_, requested_port_, bound_port_);
+            if (!http_listener) {
+                if (tls_context_ != nullptr) {
+                    SSL_CTX_free(tls_context_);
+                    tls_context_ = nullptr;
+                }
+                return std::unexpected<std::string>(http_listener.error());
             }
-            return std::unexpected<std::string>(http_listener.error());
+            listener_socket_ = *http_listener;
         }
-        listener_socket_ = *http_listener;
 
         if (tls_configuration_) {
-            auto tls_listener = create_listener(tls_configuration_->port, bound_tls_port_);
+            auto tls_listener = create_listener(bind_address_, tls_configuration_->port, bound_tls_port_);
             if (!tls_listener) {
-                close(listener_socket_);
-                listener_socket_ = -1;
+                if (listener_socket_ >= 0) {
+                    close(listener_socket_);
+                    listener_socket_ = -1;
+                }
                 SSL_CTX_free(tls_context_);
                 tls_context_ = nullptr;
                 return std::unexpected<std::string>(tls_listener.error());
@@ -660,9 +1267,12 @@ public:
 
         std::string run_error;
         while (!stop_requested_.load()) {
+            reap_finished_threads();
             std::array<pollfd, 2> events{};
             nfds_t event_count = 0;
-            events[event_count++] = {listener_socket_, POLLIN, 0};
+            if (listener_socket_ >= 0) {
+                events[event_count++] = {listener_socket_, POLLIN, 0};
+            }
             if (tls_listener_socket_ >= 0) {
                 events[event_count++] = {tls_listener_socket_, POLLIN, 0};
             }
@@ -686,6 +1296,15 @@ public:
             if (!run_error.empty()) break;
         }
 
+        // Phase 1: Graceful drain — wait up to shutdown_timeout_ for in-flight requests to finish.
+        const auto drain_deadline = std::chrono::steady_clock::now() + shutdown_timeout_;
+        while (active_connections_.load() > 0 &&
+               std::chrono::steady_clock::now() < drain_deadline) {
+            reap_finished_threads();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+
+        // Phase 2: Force-close any connections still open past the grace deadline.
         {
             std::lock_guard lock(clients_mutex_);
             for (const int descriptor : active_sockets_) {
@@ -693,6 +1312,7 @@ public:
             }
         }
         client_threads_.clear();
+        worker_thread_count_.store(0, std::memory_order_relaxed);
         run_finished_ = true;
         if (!run_error.empty()) return std::unexpected<std::string>(std::move(run_error));
         return {};
@@ -702,10 +1322,11 @@ public:
         stop_requested_.store(true);
         if (listener_socket_ >= 0) shutdown(listener_socket_, SHUT_RDWR);
         if (tls_listener_socket_ >= 0) shutdown(tls_listener_socket_, SHUT_RDWR);
-        std::lock_guard lock(clients_mutex_);
-        for (const int descriptor : active_sockets_) shutdown(descriptor, SHUT_RDWR);
     }
 
     int port() const noexcept { return bound_port_; }
     int https_port() const noexcept { return bound_tls_port_; }
+    std::size_t worker_thread_count() const noexcept {
+        return worker_thread_count_.load(std::memory_order_relaxed);
+    }
 };

@@ -9,7 +9,37 @@
 #include <sys/wait.h>
 
 #include "../NetworkingCore/ApplicationHandler.hpp"
+#include "../Subsystems/AccessLogger.hpp"
 #include "../Subsystems/IPRateLimiter.hpp"
+
+#ifdef __APPLE__
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+extern "C" std::int32_t heartstrings_swift_prepare_file_response(
+    const char* path,
+    std::int32_t is_get_request,
+    std::int32_t* descriptor_out,
+    std::uint64_t* size_out,
+    char* content_type_out,
+    std::uint32_t content_type_capacity) {
+    if (!path || !descriptor_out || !size_out) return 1;
+    struct stat st {};
+    if (::stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 1;
+    *size_out = static_cast<std::uint64_t>(st.st_size);
+    *descriptor_out = is_get_request ? ::open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (is_get_request && *descriptor_out < 0) return 1;
+    if (content_type_out && content_type_capacity > 0) {
+        std::string ext = std::filesystem::path(path).extension().string();
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const char* mime = (ext == ".txt") ? "text/plain; charset=utf-8"
+            : (ext == ".html" || ext == ".htm") ? "text/html; charset=utf-8"
+            : "application/octet-stream";
+        std::snprintf(content_type_out, static_cast<std::size_t>(content_type_capacity), "%s", mime);
+    }
+    return 0;
+}
+#endif
 
 namespace {
 
@@ -49,6 +79,130 @@ TEST(IPRateLimiter, limitsSuccessfulRequestsPerFixedWindow) {
 
     limiter.release_reservation("127.0.0.1");
     EXPECT_TRUE(limiter.reserve("127.0.0.1"));
+}
+
+TEST(IPRateLimiter, setRateLimitUpdatesThresholdAndRejectsZero) {
+    IPRateLimiter limiter;
+    EXPECT_EQ(limiter.rate_limit(), IPRateLimiter::requests_per_window);
+
+    auto invalid = limiter.set_rate_limit(0);
+    EXPECT_FALSE(invalid.has_value());
+    EXPECT_EQ(limiter.rate_limit(), IPRateLimiter::requests_per_window);
+
+    auto updated = limiter.set_rate_limit(3);
+    ASSERT_TRUE(updated.has_value()) << updated.error();
+    EXPECT_EQ(limiter.rate_limit(), 3U);
+
+    EXPECT_TRUE(limiter.reserve("10.0.0.1"));
+    EXPECT_TRUE(limiter.reserve("10.0.0.1"));
+    EXPECT_TRUE(limiter.reserve("10.0.0.1"));
+    EXPECT_FALSE(limiter.reserve("10.0.0.1"));
+    EXPECT_TRUE(limiter.reserve("10.0.0.2"));
+}
+
+TEST(IPRateLimiter, capsTrackedIpTableAndValidatesWindowDuration) {
+    IPRateLimiter limiter;
+    EXPECT_FALSE(limiter.set_window_duration(std::chrono::seconds(0)).has_value());
+    EXPECT_FALSE(limiter.set_max_tracked_ips(0).has_value());
+
+    ASSERT_TRUE(limiter.set_window_duration(std::chrono::seconds(30)).has_value());
+    EXPECT_EQ(limiter.window_duration_value(), std::chrono::seconds(30));
+
+    ASSERT_TRUE(limiter.set_max_tracked_ips(2).has_value());
+    EXPECT_EQ(limiter.max_tracked_ips(), 2U);
+
+    EXPECT_TRUE(limiter.reserve("192.0.2.1"));
+    EXPECT_TRUE(limiter.reserve("192.0.2.2"));
+    // Table is full; a 3rd distinct IP is rejected until the window expires.
+    EXPECT_FALSE(limiter.reserve("192.0.2.3"));
+    // Existing tracked IPs can still use their remaining quota.
+    EXPECT_TRUE(limiter.reserve("192.0.2.1"));
+}
+
+TEST(AccessLogger, inMemoryRingBufferEvictsOldestEntriesOnOverflow) {
+    // 4-byte length header + 5-byte payload = 9 bytes per record; capacity 22 holds at most 2 records.
+    Heartstrings::InMemoryLogRing ring(22);
+    ring.push("log-1");
+    ring.push("log-2");
+    ASSERT_EQ(ring.count(), 2U);
+    auto snap1 = ring.snapshot();
+    EXPECT_EQ(snap1, (std::vector<std::string>{"log-1", "log-2"}));
+
+    // Pushing log-3 overflows 22 bytes (27 > 22) and must evict log-1.
+    ring.push("log-3");
+    ASSERT_EQ(ring.count(), 2U);
+    auto snap2 = ring.snapshot();
+    EXPECT_EQ(snap2, (std::vector<std::string>{"log-2", "log-3"}));
+
+    // Pushing log-4 wraps around the single chunk and evicts log-2.
+    ring.push("log-4");
+    ASSERT_EQ(ring.count(), 2U);
+    auto snap3 = ring.snapshot();
+    EXPECT_EQ(snap3, (std::vector<std::string>{"log-3", "log-4"}));
+}
+
+TEST(AccessLogger, onDiskModeAppendsJsonEntries) {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("heartstrings-access-" + std::to_string(getpid()) + ".log");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+
+    Heartstrings::AccessLogger logger;
+    ASSERT_TRUE(logger.configure(
+        Heartstrings::AccessLogMode::OnDisk,
+        Heartstrings::AccessLogFormat::Json,
+        1024,
+        path).has_value());
+
+    logger.record(Heartstrings::AccessLogEntry{
+        .client_ip = "127.0.0.1",
+        .method = "GET",
+        .target = "/hello",
+        .http_version = "HTTP/1.1",
+        .status_code = 200,
+        .bytes_sent = 42,
+        .latency_ms = 1.25,
+        .user_agent = "test-agent"
+    });
+
+    std::ifstream in(path);
+    std::string line;
+    ASSERT_TRUE(std::getline(in, line));
+    EXPECT_NE(line.find("\"method\":\"GET\""), std::string::npos);
+    EXPECT_NE(line.find("\"target\":\"/hello\""), std::string::npos);
+    EXPECT_NE(line.find("\"status\":200"), std::string::npos);
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(ApplicationHandler, expandedMimeTypesAndPercentDecodedFilenames) {
+    EXPECT_EQ(Heartstrings::mime_type_for_path("app.wasm"), "application/wasm");
+    EXPECT_EQ(Heartstrings::mime_type_for_path("font.woff2"), "font/woff2");
+    EXPECT_EQ(Heartstrings::mime_type_for_path("hero.webp"), "image/webp");
+    EXPECT_EQ(Heartstrings::mime_type_for_path("mod.mjs"), "text/javascript; charset=utf-8");
+
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("heartstrings-decode-" + std::to_string(getpid()));
+    std::error_code ignored;
+    std::filesystem::create_directories(dir, ignored);
+    const auto spaced = dir / "hello world.txt";
+    {
+        std::ofstream out(spaced, std::ios::binary);
+        out << "spaced-ok";
+    }
+
+    ApplicationHandler handler;
+    ASSERT_TRUE(handler.Directory_Link("/files", dir));
+    HTTPRequest req{
+        .method = "GET",
+        .target = "/files/hello%20world.txt",
+        .version = "HTTP/1.1"
+    };
+    auto res = handler.handle(req);
+    EXPECT_EQ(res.response.statusCode, 200);
+    ASSERT_TRUE(res.file.has_value());
+    EXPECT_EQ(res.file->size(), 9U);
+
+    std::filesystem::remove_all(dir, ignored);
 }
 
 TEST(ApplicationHandler, replacementAndQueryLookupUseOnlyTheLinkedFile) {

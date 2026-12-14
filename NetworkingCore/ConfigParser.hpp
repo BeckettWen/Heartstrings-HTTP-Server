@@ -44,6 +44,27 @@ struct ServerConfig {
     std::string pq_route = "/secure";
     std::optional<std::size_t> max_connections;
     std::optional<std::size_t> memory_budget;
+    std::optional<std::string> bind_address;
+    std::optional<std::size_t> request_timeout_ms;
+    std::optional<std::size_t> tls_handshake_timeout_ms;
+    std::optional<std::size_t> shutdown_timeout_ms;
+    std::optional<std::size_t> rate_limit;
+    std::optional<std::size_t> rate_limit_window_s;
+    std::optional<std::size_t> rate_limit_max_tracked_ips;
+    std::vector<std::string> trusted_proxies;
+    std::string access_log_mode = "off"; // "off", "in_memory", or "on_disk"
+    std::optional<std::size_t> access_log_memory_bytes;
+    std::filesystem::path access_log_file;
+    std::string log_format = "text"; // "text" or "json"
+    std::optional<bool> security_headers;
+    std::optional<bool> hsts;
+    std::optional<std::uint64_t> hsts_max_age;
+    std::optional<std::string> cache_control;
+    std::optional<std::string> health_route;
+    std::optional<std::string> metrics_route;
+    std::optional<int> redirect_https_port;
+    std::filesystem::path error_page_404;
+    std::filesystem::path error_page_500;
     std::vector<RoutingRule> rules;
 
     std::expected<std::vector<ResolvedRule>, std::string> resolve_rules() const {
@@ -531,6 +552,147 @@ private:
                     return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
                 }
                 config.memory_budget = *parsed;
+            } else if (*directive == "request_timeout_ms") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.request_timeout_ms = *parsed;
+            } else if (*directive == "tls_handshake_timeout_ms") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.tls_handshake_timeout_ms = *parsed;
+            } else if (*directive == "bind" || *directive == "bind_address") {
+                if (value->empty()) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "Bind address cannot be empty"));
+                }
+                config.bind_address = std::move(*value);
+            } else if (*directive == "shutdown_timeout_ms") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.shutdown_timeout_ms = *parsed;
+            } else if (*directive == "rate_limit") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.rate_limit = *parsed;
+            } else if (*directive == "rate_limit_window_s") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.rate_limit_window_s = *parsed;
+            } else if (*directive == "rate_limit_max_tracked_ips") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.rate_limit_max_tracked_ips = *parsed;
+            } else if (*directive == "trusted_proxies") {
+                std::size_t begin = 0;
+                while (begin <= value->size()) {
+                    const std::size_t comma = value->find(',', begin);
+                    const std::string_view part = (comma == std::string::npos)
+                        ? std::string_view(*value).substr(begin)
+                        : std::string_view(*value).substr(begin, comma - begin);
+                    const std::size_t start = part.find_first_not_of(" \t");
+                    if (start != std::string_view::npos) {
+                        const std::size_t end = part.find_last_not_of(" \t");
+                        config.trusted_proxies.emplace_back(part.substr(start, end - start + 1));
+                    }
+                    if (comma == std::string::npos) break;
+                    begin = comma + 1;
+                }
+            } else if (*directive == "access_log") {
+                const std::string lower = to_lower_copy(*value);
+                if (lower == "off") {
+                    config.access_log_mode = "off";
+                } else if (lower == "in memory" || lower == "in_memory" || lower == "memory") {
+                    config.access_log_mode = "in_memory";
+                } else if (lower == "on disk" || lower == "on_disk" || lower == "disk") {
+                    config.access_log_mode = "on_disk";
+                } else {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col,
+                            "Invalid access_log '" + *value + "' (expected \"In memory\", \"On disk\", or \"Off\")"));
+                }
+            } else if (*directive == "access_log_file") {
+                if (value->empty()) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "access_log_file cannot be empty"));
+                }
+                config.access_log_file = std::filesystem::path(std::move(*value));
+            } else if (*directive == "access_log_memory_bytes") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed || *parsed < 20) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "access_log_memory_bytes must be an integer >= 20"));
+                }
+                config.access_log_memory_bytes = *parsed;
+            } else if (*directive == "log_format") {
+                const std::string lower = to_lower_copy(*value);
+                if (lower != "text" && lower != "json") {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "Invalid log_format '" + *value + "' (expected text or json)"));
+                }
+                config.log_format = lower;
+            } else if (*directive == "security_headers") {
+                auto flag = parse_bool(*value);
+                if (!flag) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, flag.error()));
+                }
+                config.security_headers = *flag;
+            } else if (*directive == "hsts") {
+                auto flag = parse_bool(*value);
+                if (!flag) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, flag.error()));
+                }
+                config.hsts = *flag;
+            } else if (*directive == "hsts_max_age") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.hsts_max_age = static_cast<std::uint64_t>(*parsed);
+            } else if (*directive == "cache_control") {
+                config.cache_control = std::move(*value);
+            } else if (*directive == "health_route") {
+                if (value->empty() || value->front() != '/') {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "health_route must start with '/'"));
+                }
+                config.health_route = std::move(*value);
+            } else if (*directive == "metrics_route") {
+                if (value->empty() || value->front() != '/') {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "metrics_route must start with '/'"));
+                }
+                config.metrics_route = std::move(*value);
+            } else if (*directive == "redirect_https_port") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed || *parsed > 65535) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "redirect_https_port must be between 1 and 65535"));
+                }
+                config.redirect_https_port = static_cast<int>(*parsed);
+            } else if (*directive == "error_page_404") {
+                if (value->empty()) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "error_page_404 cannot be empty"));
+                }
+                config.error_page_404 = std::filesystem::path(std::move(*value));
+            } else if (*directive == "error_page_500") {
+                if (value->empty()) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "error_page_500 cannot be empty"));
+                }
+                config.error_page_500 = std::filesystem::path(std::move(*value));
             } else {
                 return std::unexpected<std::string>(
                     error_at(dir_line, dir_col, "Unknown directive '" + *directive + "'"));
@@ -605,7 +767,7 @@ private:
             }
         }
 
-        if (config.rules.empty()) {
+        if (config.rules.empty() && !config.redirect_https_port.has_value()) {
             return std::unexpected<std::string>(
                 "Config '" + config.name + "' must define at least one rule in rules(...)");
         }
