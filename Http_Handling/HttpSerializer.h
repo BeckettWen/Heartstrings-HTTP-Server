@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <expected>
 #include <map>
 #include <optional>
@@ -52,13 +54,48 @@ inline std::unordered_map<HTTPParserError, int> statusCodeSet{
 
 inline std::unordered_map<int, std::string> statusCodeToText{
     {200, "OK"},
+    {206, "Partial Content"},
+    {304, "Not Modified"},
+    {308, "Permanent Redirect"},
     {400, "Bad Request"},
+    {404, "Not Found"},
+    {405, "Method Not Allowed"},
+    {408, "Request Timeout"},
     {413, "Payload Too Large"},
+    {416, "Range Not Satisfiable"},
+    {429, "Too Many Requests"},
+    {431, "Request Header Fields Too Large"},
     {500, "Internal Server Error"},
     {501, "Not Implemented"},
-    {505, "HTTP Version Not Supported"},
-    {431, "Request Header Fields Too Large"}
+    {503, "Service Unavailable"},
+    {505, "HTTP Version Not Supported"}
 };
+
+inline std::string format_http_date(std::time_t timestamp) {
+    static constexpr const char* days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char* months[] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    std::tm utc{};
+#if defined(_WIN32)
+    gmtime_s(&utc, &timestamp);
+#else
+    gmtime_r(&timestamp, &utc);
+#endif
+    char buf[40]{};
+    std::snprintf(
+        buf, sizeof(buf),
+        "%s, %02d %s %04d %02d:%02d:%02d GMT",
+        days[utc.tm_wday % 7],
+        utc.tm_mday,
+        months[utc.tm_mon % 12],
+        utc.tm_year + 1900,
+        utc.tm_hour,
+        utc.tm_min,
+        utc.tm_sec);
+    return buf;
+}
 
 class httpSerializer {
 protected:
@@ -96,15 +133,23 @@ public:
 
         std::map<std::string, std::string> ordered_headers;
         bool has_connection_header = false;
+        bool has_date_header = false;
         for (const auto& [name, value] : response.headers) {
             const std::string normalized_name = lowercase(name);
             if (normalized_name == "content-length") continue;
             if (normalized_name == "connection") has_connection_header = true;
+            if (normalized_name == "date") has_date_header = true;
             ordered_headers[name] = value;
         }
-        ordered_headers["Content-Length"] =
-            std::to_string(response.contentLength.value_or(response.body.size()));
+        if (response.statusCode != 304 && response.statusCode != 204) {
+            ordered_headers["Content-Length"] =
+                std::to_string(response.contentLength.value_or(response.body.size()));
+        }
         if (!has_connection_header) ordered_headers["Connection"] = "close";
+        if (!has_date_header) {
+            ordered_headers["Date"] = format_http_date(
+                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+        }
 
         for (const auto& [name, value] : ordered_headers) {
             const std::string header_line = name + ": " + value + universalCode;

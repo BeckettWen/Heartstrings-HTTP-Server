@@ -90,10 +90,28 @@ config main
 | `pq_module` | For OHTTP | File path | Path to `libheartstrings_post_quantum.dylib` / `.so` / `.dll`. |
 | `pq_route` | No | Absolute path | OHTTP encrypted POST endpoint path (default: `/secure`). |
 | `max_connections` | No | Positive integer | Maximum concurrent connections (default: `128`). |
-| `memory_budget` | No | Positive integer (bytes) | Payload memory budget (default: `536870912` / 512 MiB). |
+| `memory_budget` | No | Positive integer (bytes) | Global payload memory budget shared across all connections (default: `536870912` / 512 MiB). |
+| `bind` (alias `bind_address`) | No | IPv4 or IPv6 literal | Network interface to bind (e.g. `"127.0.0.1"`, `"::1"`, `"0.0.0.0"`). Defaults to dual-stack `::` with IPv4 fallback. |
 | `request_timeout_ms` | No | Positive integer (ms) | Maximum time to receive a complete HTTP request (default: `30000` / 30s). |
 | `tls_handshake_timeout_ms` | No | Positive integer (ms) | Maximum time to complete a TLS handshake (default: `10000` / 10s). |
-| `rules(...)` | **Yes** | `"<key>" => "<target>"` entries | Routing table. At least one rule is required. |
+| `shutdown_timeout_ms` | No | Positive integer (ms) | Graceful drain period for in-flight requests on shutdown (default: `5000` / 5s). |
+| `rate_limit` | No | Positive integer | Maximum successful requests per IP per window (default: `150`). |
+| `rate_limit_window_s` | No | Positive integer (s) | Fixed rate-limit window duration in seconds (default: `15`). |
+| `rate_limit_max_tracked_ips` | No | Positive integer | Maximum distinct IPs tracked per window to bound memory (default: `65536`). |
+| `trusted_proxies` | No | Comma-separated IPs | Peer proxy IPs allowed to supply client IP via `X-Forwarded-For` (e.g. `"127.0.0.1,::1"`). |
+| `access_log` | No | `"In memory"`, `"On disk"`, `"Off"` | Access logging destination (default: `"Off"`). `"In memory"` stores entries in a single pre-allocated FIFO ring chunk that evicts oldest entries on overflow. |
+| `access_log_memory_bytes` | No | Positive integer `>= 20` | Size of the single in-memory log chunk in bytes when `access_log="In memory"` (default: `1048576` / 1 MiB). |
+| `access_log_file` | No | File path | Log file path when `access_log="On disk"` (default: `"access.log"` next to config). |
+| `log_format` | No | `text`, `json` | Access log record format (default: `text`). |
+| `security_headers` | No | `on`, `off` | Emits `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy` (default: `on`). |
+| `hsts` | No | `on`, `off` | Emits `Strict-Transport-Security` on HTTPS responses (default: `off`). |
+| `hsts_max_age` | No | Positive integer (s) | `max-age` value for `Strict-Transport-Security` (default: `31536000`). |
+| `cache_control` | No | Header value string | `Cache-Control` header applied to static file responses (e.g. `"public, max-age=3600"`). |
+| `health_route` | No | Absolute path | Enables a JSON health-check endpoint (e.g. `"/healthz"`). |
+| `metrics_route` | No | Absolute path | Enables a Prometheus/OpenMetrics counters endpoint (e.g. `"/metrics"`). |
+| `redirect_https_port` | No | `1`–`65535` | On HTTP blocks, redirects all requests with `308 Permanent Redirect` to HTTPS on the given port. |
+| `error_page_404` / `error_page_500` | No | File path | Custom HTML file served for `404` or `500` responses instead of plain text. |
+| `rules(...)` | Conditional | `"<key>" => "<target>"` entries | Routing table. Required unless `redirect_https_port` is set. |
 
 ---
 
