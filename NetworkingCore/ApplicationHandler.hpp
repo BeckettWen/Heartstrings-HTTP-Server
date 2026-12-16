@@ -24,6 +24,8 @@
 
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
+#include "FoundationDBGateway.hpp"
+#include "ScriptCrudGateway.hpp"
 #include "ScriptExecution.hpp"
 #include "PostQuantumGateway.hpp"
 
@@ -439,6 +441,9 @@ private:
     Routing routing_;
     mutable std::shared_mutex post_quantum_mutex_;
     std::shared_ptr<PostQuantumGateway> post_quantum_;
+    mutable std::shared_mutex crud_mutex_;
+    std::shared_ptr<Heartstrings::FoundationDBGateway> fdb_gateway_;
+    std::shared_ptr<Heartstrings::ScriptCrudGateway> script_crud_gateway_;
     mutable std::shared_mutex config_mutex_;
     std::string cache_control_;
     std::unordered_map<int, std::filesystem::path> error_pages_;
@@ -622,6 +627,30 @@ public:
         return request.target.substr(0, query) == post_quantum_->route();
     }
 
+    std::expected<void, std::string> enable_foundationdb_crud(
+        Heartstrings::FoundationDBConfig config) {
+        auto gateway = Heartstrings::FoundationDBGateway::create(std::move(config));
+        if (!gateway) return std::unexpected<std::string>(gateway.error());
+        std::unique_lock lock(crud_mutex_);
+        if (fdb_gateway_) {
+            return std::unexpected<std::string>("FoundationDB CRUD backend is already enabled");
+        }
+        fdb_gateway_ = std::move(*gateway);
+        return {};
+    }
+
+    std::expected<void, std::string> enable_script_crud(
+        Heartstrings::ScriptCrudConfig config) {
+        auto gateway = Heartstrings::ScriptCrudGateway::create(std::move(config));
+        if (!gateway) return std::unexpected<std::string>(gateway.error());
+        std::unique_lock lock(crud_mutex_);
+        if (script_crud_gateway_) {
+            return std::unexpected<std::string>("Script CRUD backend is already enabled");
+        }
+        script_crud_gateway_ = std::move(*gateway);
+        return {};
+    }
+
     std::expected<void, std::string> File_Link(std::string route, std::filesystem::path file) {
         return routing_.set(std::move(route), std::move(file));
     }
@@ -742,6 +771,35 @@ public:
                 .body = std::string(encrypted->begin(), encrypted->end())
             }};
         }
+
+        // Dynamic server-side CRUD routing (allowlisted preset scripts and/or FoundationDB)
+        {
+            std::shared_ptr<Heartstrings::ScriptCrudGateway> script_gw;
+            std::shared_ptr<Heartstrings::FoundationDBGateway> fdb_gw;
+            const std::size_t query = request.target.find('?');
+            const std::string_view req_path = (query == std::string::npos)
+                ? std::string_view(request.target)
+                : std::string_view(request.target).substr(0, query);
+            {
+                std::shared_lock lock(crud_mutex_);
+                if (script_crud_gateway_ && script_crud_gateway_->matches_path(req_path)) {
+                    script_gw = script_crud_gateway_;
+                } else if (fdb_gateway_ && fdb_gateway_->matches_path(req_path)) {
+                    fdb_gw = fdb_gateway_;
+                }
+            }
+            if (script_gw) {
+                auto response = script_gw->handle(request);
+                response.suppressBody = (request.method == "HEAD");
+                return ApplicationResponse{.response = std::move(response)};
+            }
+            if (fdb_gw) {
+                auto response = fdb_gw->handle(request);
+                response.suppressBody = (request.method == "HEAD");
+                return ApplicationResponse{.response = std::move(response)};
+            }
+        }
+
         if (request.method != "GET" && request.method != "HEAD") {
             auto response = error_response(405, "Method Not Allowed", "Method Not Allowed");
             response.headers["Allow"] = "GET, HEAD";

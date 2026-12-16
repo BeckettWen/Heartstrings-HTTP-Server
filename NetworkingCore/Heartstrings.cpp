@@ -49,6 +49,14 @@ std::expected<std::vector<std::uint8_t>, std::string> Server::post_quantum_confi
     return implementation_->server.post_quantum_configuration();
 }
 
+std::expected<void, std::string> Server::enable_foundationdb_crud(FoundationDBConfig config) {
+    return implementation_->server.enable_foundationdb_crud(std::move(config));
+}
+
+std::expected<void, std::string> Server::enable_script_crud(ScriptCrudConfig config) {
+    return implementation_->server.enable_script_crud(std::move(config));
+}
+
 std::expected<void, std::string> Server::set_maximum_connections(std::size_t maximum_connections) {
     return implementation_->server.set_maximum_connections(maximum_connections);
 }

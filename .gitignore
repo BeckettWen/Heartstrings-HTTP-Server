@@ -1,0 +1,5 @@
+# Bundled Apple FoundationDB binaries (exceed GitHub's 100 MB file limit).
+# Run ./FoundationDB/fetch_foundationdb.sh or pass -DHEARTSTRINGS_FETCH_FOUNDATIONDB=ON to CMake.
+FoundationDB/bin/
+FoundationDB/lib/
+FoundationDB/local_data/

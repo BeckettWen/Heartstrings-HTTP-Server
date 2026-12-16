@@ -148,8 +148,9 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const std::filesystem::path exe_dir = executable_directory(argv[0]);
     if (config_path.empty()) {
-        config_path = executable_directory(argv[0]) / "heartstrings.conf";
+        config_path = exe_dir / "heartstrings.conf";
         if (!std::filesystem::exists(config_path)) {
             std::cerr << "Config file not found next to executable: " << config_path.string() << "\n";
             print_usage(argv[0]);
@@ -368,6 +369,64 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        if (cfg.db_crud) {
+            if (cfg.db_backend == "foundationdb" || cfg.db_backend == "both") {
+                std::filesystem::path fdb_lib = cfg.fdb_library.empty()
+                    ? std::filesystem::path{}
+                    : resolve_path(config_dir, cfg.fdb_library);
+                if (fdb_lib.empty()) {
+#if defined(__APPLE__)
+                    constexpr const char* bundled_name = "libfdb_c.dylib";
+#else
+                    constexpr const char* bundled_name = "libfdb_c.so";
+#endif
+                    const auto bundled_candidate = exe_dir / "foundationdb" / "lib" / bundled_name;
+                    if (std::filesystem::exists(bundled_candidate)) {
+                        fdb_lib = bundled_candidate;
+                    }
+                }
+                std::filesystem::path fdb_cluster = cfg.fdb_cluster_file.empty()
+                    ? std::filesystem::path{}
+                    : resolve_path(config_dir, cfg.fdb_cluster_file);
+
+                auto fdb_res = server->enable_foundationdb_crud(Heartstrings::FoundationDBConfig{
+                    .route = cfg.db_route,
+                    .cluster_file = std::move(fdb_cluster),
+                    .library_path = std::move(fdb_lib),
+                    .api_version = cfg.fdb_api_version,
+                    .key_prefix = cfg.fdb_key_prefix,
+                    .timeout_ms = cfg.fdb_timeout_ms.value_or(5000),
+                    .auth_token = cfg.db_auth_token
+                });
+                if (!fdb_res) {
+                    std::cerr << "[" << cfg.name << "] enable_foundationdb_crud failed: "
+                              << fdb_res.error() << "\n";
+                    return 1;
+                }
+            }
+
+            if (cfg.db_backend == "script" || cfg.db_backend == "both") {
+                Heartstrings::ScriptCrudConfig script_cfg;
+                script_cfg.timeout_ms = cfg.script_crud_timeout_ms.value_or(5000);
+                script_cfg.max_output_bytes = cfg.script_crud_max_output_bytes.value_or(1024 * 1024);
+                script_cfg.auth_token = cfg.db_auth_token;
+                script_cfg.routes.reserve(cfg.script_routes.size());
+                for (const auto& entry : cfg.script_routes) {
+                    script_cfg.routes.push_back(Heartstrings::ScriptCrudRoute{
+                        .method = entry.method,
+                        .route = entry.route,
+                        .script_path = resolve_path(config_dir, entry.script_path)
+                    });
+                }
+                auto script_res = server->enable_script_crud(std::move(script_cfg));
+                if (!script_res) {
+                    std::cerr << "[" << cfg.name << "] enable_script_crud failed: "
+                              << script_res.error() << "\n";
+                    return 1;
+                }
+            }
+        }
+
         instances.push_back(RunningInstance{
             .config = std::move(cfg),
             .server = std::move(server)
@@ -408,8 +467,11 @@ int main(int argc, char* argv[]) {
     for (const auto& instance : instances) {
         std::cout << "[" << instance.config.name << "] listening ("
                   << instance.config.protocol
-                  << ", post_quantum=" << (instance.config.post_quantum ? "on" : "off")
-                  << ") on port " << instance.config.port;
+                  << ", post_quantum=" << (instance.config.post_quantum ? "on" : "off");
+        if (instance.config.db_crud) {
+            std::cout << ", db_crud=" << instance.config.db_backend;
+        }
+        std::cout << ") on port " << instance.config.port;
         if (!instance.config.domain.empty()) {
             std::cout << " for domain " << instance.config.domain;
         }

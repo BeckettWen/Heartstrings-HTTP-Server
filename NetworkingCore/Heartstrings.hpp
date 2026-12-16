@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+#include "FoundationDBGateway.hpp"
+#include "ScriptCrudGateway.hpp"
 #include "ScriptExecution.hpp"
 #include "PostQuantumTypes.hpp"
 
@@ -46,6 +48,10 @@ public:
         std::filesystem::path module, std::string route, EncryptedHandler handler);
     // Authenticate this ephemeral configuration before distributing it to clients.
     std::expected<std::vector<std::uint8_t>, std::string> post_quantum_configuration() const;
+    // Optional server-side FoundationDB CRUD backend; configure before start().
+    std::expected<void, std::string> enable_foundationdb_crud(FoundationDBConfig config);
+    // Optional server-side allowlisted preset script CRUD backend; configure before start().
+    std::expected<void, std::string> enable_script_crud(ScriptCrudConfig config);
     // Configure a positive HTTP+HTTPS connection cap before start(); default is 128.
     std::expected<void, std::string> set_maximum_connections(std::size_t maximum_connections);
     // Configure the positive lazy payload-memory budget before start(); default is 512 MiB.

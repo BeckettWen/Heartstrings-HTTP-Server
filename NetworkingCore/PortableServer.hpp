@@ -1006,6 +1006,18 @@ public:
         return application_handler_.post_quantum_configuration();
     }
 
+    std::expected<void, std::string> enable_foundationdb_crud(
+        Heartstrings::FoundationDBConfig config) {
+        if (started_) return std::unexpected<std::string>("FoundationDB CRUD must be configured before start()");
+        return application_handler_.enable_foundationdb_crud(std::move(config));
+    }
+
+    std::expected<void, std::string> enable_script_crud(
+        Heartstrings::ScriptCrudConfig config) {
+        if (started_) return std::unexpected<std::string>("Script CRUD must be configured before start()");
+        return application_handler_.enable_script_crud(std::move(config));
+    }
+
     std::expected<void, std::string> set_maximum_connections(std::size_t limit) {
         if (started_) {
             return std::unexpected<std::string>(

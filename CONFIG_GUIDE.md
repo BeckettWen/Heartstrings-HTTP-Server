@@ -111,7 +111,19 @@ config main
 | `metrics_route` | No | Absolute path | Enables a Prometheus/OpenMetrics counters endpoint (e.g. `"/metrics"`). |
 | `redirect_https_port` | No | `1`–`65535` | On HTTP blocks, redirects all requests with `308 Permanent Redirect` to HTTPS on the given port. |
 | `error_page_404` / `error_page_500` | No | File path | Custom HTML file served for `404` or `500` responses instead of plain text. |
-| `rules(...)` | Conditional | `"<key>" => "<target>"` entries | Routing table. Required unless `redirect_https_port` is set. |
+| `db_crud` | No | `on`, `off`, `true`, `false`, `1`, `0` | Enables server-side database CRUD endpoints for this block (default: `off`). |
+| `db_backend` | No | `foundationdb` (alias `fdb`), `script`, `both` | Selects the CRUD backend when `db_crud=on` (default: `foundationdb`, using the bundled Apple FoundationDB runtime). |
+| `db_route` | No | Absolute path | Base URL path for native FoundationDB CRUD endpoints (default: `"/api/db"`). |
+| `fdb_cluster_file` | No | File path | Path to the FoundationDB `fdb.cluster` file (defaults to system default if omitted). |
+| `fdb_library` | No | File path | Explicit path to `libfdb_c.dylib` / `.so`. Defaults to the bundled `<exe_dir>/foundationdb/lib/libfdb_c.dylib` before checking system paths. |
+| `fdb_api_version` | No | Positive integer | FoundationDB C API version (default: `730`). |
+| `fdb_key_prefix` | No | String | Namespace prefix automatically prepended to all FoundationDB keys (default: `"<config_name>/"`). |
+| `fdb_timeout_ms` | No | Positive integer (ms) | Per-transaction FoundationDB timeout (default: `5000`). |
+| `script_routes(...)` | For `script`/`both` | `"<METHOD> /path" => "<script>"` | Allowlisted preset CRUD scripts invoked via `stdin`/`stdout` pipes. |
+| `script_crud_timeout_ms` | No | Positive integer (ms) | Max execution time per preset CRUD script call (default: `5000`). |
+| `script_crud_max_output_bytes` | No | Positive integer (bytes) | Max `stdout` bytes captured from a preset CRUD script (default: `1048576` / 1 MiB). |
+| `db_auth_token` | No | String or `"env:VAR"` | Optional Bearer token required on `Authorization: Bearer <token>` for CRUD endpoints. |
+| `rules(...)` | Conditional | `"<key>" => "<target>"` entries | Routing table. Required unless `redirect_https_port` or `db_crud=on` is set. |
 
 ---
 

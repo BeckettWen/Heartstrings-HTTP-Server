@@ -22,6 +22,12 @@ struct RoutingRule {
     std::filesystem::path file_path;
 };
 
+struct ScriptRouteRule {
+    std::string method; // GET, POST, PUT, DELETE, PATCH, or *
+    std::string route;  // Normalized absolute path starting with '/'
+    std::filesystem::path script_path;
+};
+
 struct ResolvedRule {
     std::string host; // Empty means match any host (path-only rule without domain).
     std::string route;
@@ -65,6 +71,18 @@ struct ServerConfig {
     std::optional<int> redirect_https_port;
     std::filesystem::path error_page_404;
     std::filesystem::path error_page_500;
+    bool db_crud = false;
+    std::string db_backend = "foundationdb"; // "foundationdb" (default), "script", or "both"
+    std::string db_route = "/api/db";
+    std::filesystem::path fdb_cluster_file;
+    std::filesystem::path fdb_library;
+    int fdb_api_version = 730;
+    std::string fdb_key_prefix;
+    std::optional<std::size_t> fdb_timeout_ms;
+    std::optional<std::size_t> script_crud_timeout_ms;
+    std::optional<std::size_t> script_crud_max_output_bytes;
+    std::string db_auth_token;
+    std::vector<ScriptRouteRule> script_routes;
     std::vector<RoutingRule> rules;
 
     std::expected<std::vector<ResolvedRule>, std::string> resolve_rules() const {
@@ -406,6 +424,107 @@ private:
         return rules;
     }
 
+    std::expected<std::vector<ScriptRouteRule>, std::string> parse_script_routes_block() {
+        skip_whitespace_and_comments();
+        if (!consume_literal("(")) {
+            return std::unexpected<std::string>(error_here("Expected '(' after 'script_routes'"));
+        }
+
+        std::vector<ScriptRouteRule> routes;
+        while (true) {
+            skip_whitespace_and_comments();
+            if (eof()) {
+                return std::unexpected<std::string>(error_here("Unterminated script_routes(...) block"));
+            }
+            if (peek() == ')') {
+                advance();
+                break;
+            }
+
+            const std::size_t key_line = line_;
+            const std::size_t key_col = col_;
+            auto spec = (peek() == '"') ? parse_quoted_string() : parse_value();
+            if (!spec) return std::unexpected<std::string>(spec.error());
+            if (spec->empty()) {
+                return std::unexpected<std::string>(
+                    error_at(key_line, key_col, "Script route key cannot be empty"));
+            }
+
+            std::string method = "POST";
+            std::string route = *spec;
+            if (route.front() != '/') {
+                const std::size_t space = route.find_first_of(" \t");
+                if (space == std::string::npos) {
+                    return std::unexpected<std::string>(
+                        error_at(key_line, key_col,
+                            "Script route '" + *spec + "' must be '<METHOD> /path' or '/path'"));
+                }
+                method = route.substr(0, space);
+                for (char& ch : method) {
+                    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                }
+                const std::size_t path_start = route.find_first_not_of(" \t", space);
+                if (path_start == std::string::npos) {
+                    return std::unexpected<std::string>(
+                        error_at(key_line, key_col, "Script route is missing URL path"));
+                }
+                route = route.substr(path_start);
+            }
+
+            if (method != "GET" && method != "POST" && method != "PUT" &&
+                method != "DELETE" && method != "PATCH" && method != "*") {
+                return std::unexpected<std::string>(
+                    error_at(key_line, key_col,
+                        "Unsupported HTTP method '" + method + "' in script_routes"));
+            }
+            if (route.empty() || route.front() != '/' ||
+                route.find('?') != std::string::npos || route.find('#') != std::string::npos) {
+                return std::unexpected<std::string>(
+                    error_at(key_line, key_col,
+                        "Script route path '" + route + "' must be an absolute URL path without query or fragment"));
+            }
+            while (route.size() > 1 && route.back() == '/') {
+                route.pop_back();
+            }
+
+            skip_whitespace_and_comments();
+            if (!consume_literal("=>")) {
+                return std::unexpected<std::string>(
+                    error_here("Expected '=>' between script route and script path"));
+            }
+
+            skip_whitespace_and_comments();
+            const std::size_t path_line = line_;
+            const std::size_t path_col = col_;
+            auto script_path = (peek() == '"') ? parse_quoted_string() : parse_value();
+            if (!script_path) return std::unexpected<std::string>(script_path.error());
+            if (script_path->empty()) {
+                return std::unexpected<std::string>(
+                    error_at(path_line, path_col, "Script path cannot be empty"));
+            }
+
+            routes.push_back(ScriptRouteRule{
+                .method = std::move(method),
+                .route = std::move(route),
+                .script_path = std::filesystem::path(std::move(*script_path))
+            });
+
+            skip_whitespace_and_comments();
+            if (peek() == ',') {
+                advance();
+                continue;
+            }
+            if (peek() == ')') {
+                advance();
+                break;
+            }
+            return std::unexpected<std::string>(
+                error_here("Expected ',' or ')' after script_routes entry"));
+        }
+
+        return routes;
+    }
+
     std::expected<ServerConfig, std::string> parse_config_block() {
         skip_whitespace_and_comments();
         const std::size_t kw_line = line_;
@@ -463,6 +582,16 @@ private:
                     config.rules.end(),
                     std::make_move_iterator(parsed_rules->begin()),
                     std::make_move_iterator(parsed_rules->end()));
+                continue;
+            }
+
+            if (*directive == "script_routes") {
+                auto parsed_scripts = parse_script_routes_block();
+                if (!parsed_scripts) return std::unexpected<std::string>(parsed_scripts.error());
+                config.script_routes.insert(
+                    config.script_routes.end(),
+                    std::make_move_iterator(parsed_scripts->begin()),
+                    std::make_move_iterator(parsed_scripts->end()));
                 continue;
             }
 
@@ -693,6 +822,73 @@ private:
                         error_at(val_line, val_col, "error_page_500 cannot be empty"));
                 }
                 config.error_page_500 = std::filesystem::path(std::move(*value));
+            } else if (*directive == "db_crud") {
+                auto flag = parse_bool(*value);
+                if (!flag) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, flag.error()));
+                }
+                config.db_crud = *flag;
+            } else if (*directive == "db_backend") {
+                std::string lower = to_lower_copy(*value);
+                if (lower == "fdb") lower = "foundationdb";
+                if (lower != "foundationdb" && lower != "script" && lower != "both") {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col,
+                            "Invalid db_backend '" + *value + "' (expected foundationdb, script, or both)"));
+                }
+                config.db_backend = std::move(lower);
+            } else if (*directive == "db_route") {
+                if (value->empty() || value->front() != '/' ||
+                    value->find('?') != std::string::npos || value->find('#') != std::string::npos) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "db_route must be an absolute path starting with '/'"));
+                }
+                std::string route = std::move(*value);
+                while (route.size() > 1 && route.back() == '/') {
+                    route.pop_back();
+                }
+                config.db_route = std::move(route);
+            } else if (*directive == "fdb_cluster_file") {
+                if (value->empty()) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "fdb_cluster_file cannot be empty"));
+                }
+                config.fdb_cluster_file = std::filesystem::path(std::move(*value));
+            } else if (*directive == "fdb_library") {
+                if (value->empty()) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "fdb_library cannot be empty"));
+                }
+                config.fdb_library = std::filesystem::path(std::move(*value));
+            } else if (*directive == "fdb_api_version") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed || *parsed > 10000) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "fdb_api_version must be a positive integer"));
+                }
+                config.fdb_api_version = static_cast<int>(*parsed);
+            } else if (*directive == "fdb_key_prefix") {
+                config.fdb_key_prefix = std::move(*value);
+            } else if (*directive == "fdb_timeout_ms") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.fdb_timeout_ms = *parsed;
+            } else if (*directive == "script_crud_timeout_ms") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.script_crud_timeout_ms = *parsed;
+            } else if (*directive == "script_crud_max_output_bytes") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.script_crud_max_output_bytes = *parsed;
+            } else if (*directive == "db_auth_token") {
+                config.db_auth_token = std::move(*value);
             } else {
                 return std::unexpected<std::string>(
                     error_at(dir_line, dir_col, "Unknown directive '" + *directive + "'"));
@@ -767,7 +963,19 @@ private:
             }
         }
 
-        if (config.rules.empty() && !config.redirect_https_port.has_value()) {
+        if (config.db_crud) {
+            if (config.fdb_key_prefix.empty()) {
+                config.fdb_key_prefix = config.name + "/";
+            }
+            if ((config.db_backend == "script" || config.db_backend == "both") &&
+                config.script_routes.empty()) {
+                return std::unexpected<std::string>(
+                    "Config '" + config.name + "' with db_backend='" + config.db_backend +
+                    "' requires at least one entry in script_routes(...)");
+            }
+        }
+
+        if (config.rules.empty() && !config.redirect_https_port.has_value() && !config.db_crud) {
             return std::unexpected<std::string>(
                 "Config '" + config.name + "' must define at least one rule in rules(...)");
         }
