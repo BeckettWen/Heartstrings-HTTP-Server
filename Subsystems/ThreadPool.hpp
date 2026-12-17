@@ -68,12 +68,13 @@ namespace Aegis_ThreadPool {
                     }
 
                     auto completed_task = *task_iterator;
+                    running_tasks_.erase(task_iterator);
                     lock.unlock();
                     if (completed_task->worker.joinable()) {
                         completed_task->worker.join();
                     }
                     lock.lock();
-                    task_iterator = running_tasks_.erase(task_iterator);
+                    task_iterator = running_tasks_.begin();
                 }
 
                 // Start queued work in submission order, up to the shared limit.
@@ -106,14 +107,14 @@ namespace Aegis_ThreadPool {
                     }
                 }
 
-                if (shutdown_requested_ && pending_tasks_.empty() && active_task_count_ == 0) {
+                if (shutdown_requested_ && pending_tasks_.empty() && running_tasks_.empty()) {
                     return;
                 }
 
                 condition_.wait(lock, [this] {
                     return has_completed_task_locked() ||
                         (active_task_count_ < maximum_concurrent_tasks_ && !pending_tasks_.empty()) ||
-                        (shutdown_requested_ && pending_tasks_.empty() && active_task_count_ == 0);
+                        (shutdown_requested_ && pending_tasks_.empty() && running_tasks_.empty());
                 });
             }
         }

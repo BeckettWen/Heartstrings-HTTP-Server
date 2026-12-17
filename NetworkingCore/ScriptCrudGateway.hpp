@@ -53,10 +53,15 @@ public:
             return std::unexpected<std::string>("Script CRUD max_output_bytes must be > 0");
         }
 
+        auto resolved_token = detail::resolve_auth_token(config.auth_token);
+        if (!resolved_token) {
+            return std::unexpected<std::string>(resolved_token.error());
+        }
+
         auto gateway = std::shared_ptr<ScriptCrudGateway>(new ScriptCrudGateway());
         gateway->timeout_ms_ = config.timeout_ms;
         gateway->max_output_bytes_ = config.max_output_bytes;
-        gateway->auth_token_ = detail::resolve_auth_token(config.auth_token);
+        gateway->auth_token_ = std::move(*resolved_token);
 
         for (auto& entry : config.routes) {
             if (entry.route.empty() || entry.route.front() != '/' ||

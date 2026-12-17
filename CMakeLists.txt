@@ -71,6 +71,14 @@ if(GTest_FOUND)
         GTest::gtest_main Threads::Threads ${CMAKE_DL_LIBS})
 
     add_test(NAME heartstrings_db_crud_tests COMMAND heartstrings_db_crud_tests)
+
+    add_executable(heartstrings_core_bugfix_tests tests/core_bugfix_tests.cpp)
+    target_compile_features(heartstrings_core_bugfix_tests PRIVATE cxx_std_23)
+    target_include_directories(heartstrings_core_bugfix_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(heartstrings_core_bugfix_tests PRIVATE
+        GTest::gtest_main OpenSSL::SSL OpenSSL::Crypto Threads::Threads ${CMAKE_DL_LIBS})
+
+    add_test(NAME heartstrings_core_bugfix_tests COMMAND heartstrings_core_bugfix_tests)
 endif()
 add_executable(heartstrings_server_release NetworkingCore/ServerMain.cpp)
 target_compile_features(heartstrings_server_release PRIVATE cxx_std_23)

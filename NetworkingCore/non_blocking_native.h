@@ -1029,7 +1029,8 @@ private:
                 connection->response_file->descriptor(),
                 connection->response_bytes.data(),
                 chunk_size,
-                static_cast<off_t>(connection->response_file_offset));
+                static_cast<off_t>(
+                    connection->response_file->offset() + connection->response_file_offset));
         } while (bytes_read == -1 && errno == EINTR);
 
         if (bytes_read <= 0) return false;
@@ -1040,6 +1041,8 @@ private:
     }
 
     void handle_client_write(const std::shared_ptr<client_connection>& connection) {
+        constexpr std::size_t max_chunks_per_event = 8;
+        std::size_t chunks_loaded = 0;
         while (true) {
             if (connection->response_offset >= connection->response_bytes.size()) {
                 if (connection->response_file &&
@@ -1048,7 +1051,15 @@ private:
                         close_client(connection->descriptor);
                         return;
                     }
-                    return;
+                    ++chunks_loaded;
+                    if (chunks_loaded > max_chunks_per_event) {
+                        connection->tls_write_wants_read = false;
+                        if (!set_client_write_interest(connection, true)) {
+                            close_client(connection->descriptor);
+                        }
+                        return;
+                    }
+                    continue;
                 }
                 finish_response_write(connection);
                 return;

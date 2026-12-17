@@ -62,12 +62,19 @@ inline std::string json_escape(std::string_view input) {
     return out;
 }
 
-inline std::string resolve_auth_token(const std::string& raw) {
+inline std::expected<std::string, std::string> resolve_auth_token(const std::string& raw) {
     if (raw.starts_with("env:")) {
         const std::string var_name = raw.substr(4);
-        if (var_name.empty()) return {};
+        if (var_name.empty()) {
+            return std::unexpected<std::string>(
+                "Auth token 'env:' reference is missing an environment variable name");
+        }
         const char* env_val = std::getenv(var_name.c_str());
-        return env_val ? std::string(env_val) : std::string{};
+        if (env_val == nullptr || *env_val == '\0') {
+            return std::unexpected<std::string>(
+                "Auth token environment variable '" + var_name + "' is unset or empty");
+        }
+        return std::string(env_val);
     }
     return raw;
 }
@@ -390,6 +397,11 @@ public:
             config.route.pop_back();
         }
 
+        auto resolved_token = detail::resolve_auth_token(config.auth_token);
+        if (!resolved_token) {
+            return std::unexpected<std::string>(resolved_token.error());
+        }
+
         auto& runtime = FoundationDBRuntime::instance();
         if (auto init = runtime.ensure_initialized(config.library_path, config.api_version); !init) {
             return std::unexpected<std::string>(init.error());
@@ -409,7 +421,7 @@ public:
         gateway->route_ = std::move(config.route);
         gateway->key_prefix_ = std::move(config.key_prefix);
         gateway->timeout_ms_ = static_cast<std::int64_t>(config.timeout_ms);
-        gateway->auth_token_ = detail::resolve_auth_token(config.auth_token);
+        gateway->auth_token_ = std::move(*resolved_token);
         return gateway;
     }
 
