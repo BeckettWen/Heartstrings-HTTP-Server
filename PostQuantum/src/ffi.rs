@@ -1,11 +1,16 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
-use crate::{Gateway, MAX_MESSAGE_LENGTH};
+use crate::{Error, Gateway, MAX_MESSAGE_LENGTH};
 
 const MAX_CONTENT: usize = MAX_MESSAGE_LENGTH - 4096;
+
+thread_local! {
+    static RESPONSE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[repr(C)]
 pub struct Buffer {
@@ -159,21 +164,31 @@ fn process_inner(
     {
         return inner_response(400, b"Bad Request");
     }
-    let mut output = vec![0; MAX_CONTENT];
-    let length = unsafe {
-        callback(
-            context,
-            request.content().as_ptr(),
-            request.content().len(),
-            output.as_mut_ptr(),
-            output.len(),
-        )
+    let run_with_buffer = |output: &mut Vec<u8>| -> Vec<u8> {
+        if output.len() < MAX_CONTENT {
+            output.resize(MAX_CONTENT, 0);
+        }
+        let length = unsafe {
+            callback(
+                context,
+                request.content().as_ptr(),
+                request.content().len(),
+                output.as_mut_ptr(),
+                MAX_CONTENT,
+            )
+        };
+        if length > MAX_CONTENT {
+            return inner_response(500, b"Internal Server Error");
+        }
+        inner_response(200, &output[..length])
     };
-    if length > output.len() {
-        return inner_response(500, b"Internal Server Error");
-    }
-    output.truncate(length);
-    inner_response(200, &output)
+    RESPONSE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => run_with_buffer(&mut scratch),
+        Err(_) => {
+            let mut fallback = Vec::new();
+            run_with_buffer(&mut fallback)
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -210,6 +225,7 @@ pub unsafe extern "C" fn heartstrings_pq_handle(
             unsafe { *out = Buffer::from_vec(bytes) };
             1
         }
+        Ok(Err(Error::ReplayCapacityReached)) => -2,
         _ => 0,
     }
 }

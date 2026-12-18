@@ -33,15 +33,40 @@ extern "C" std::int32_t heartstrings_swift_prepare_file_response(
     std::uint64_t* size_out,
     char* content_type_out,
     std::uint32_t content_type_capacity) {
-    if (!path || !descriptor_out || !size_out) return 1;
+    if (!path || !descriptor_out || !size_out || !content_type_out || content_type_capacity == 0) {
+        return 5;
+    }
+    *descriptor_out = -1;
+    *size_out = 0;
+    content_type_out[0] = '\0';
+
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd == -1) {
+        return (errno == ENOENT || errno == ENOTDIR) ? 1 : 3;
+    }
+
     struct stat st {};
-    if (::stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 1;
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        return 4;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        ::close(fd);
+        return 2;
+    }
+
+    const std::string mime = Heartstrings::mime_type_for_path(std::filesystem::path(path));
+    if (mime.size() + 1 > static_cast<std::size_t>(content_type_capacity)) {
+        ::close(fd);
+        return 5;
+    }
+    std::snprintf(content_type_out, static_cast<std::size_t>(content_type_capacity), "%s", mime.c_str());
+
     *size_out = static_cast<std::uint64_t>(st.st_size);
-    *descriptor_out = is_get_request ? ::open(path, O_RDONLY) : -1;
-    if (is_get_request && *descriptor_out < 0) return 1;
-    if (content_type_out && content_type_capacity > 0) {
-        const std::string mime = Heartstrings::mime_type_for_path(std::filesystem::path(path));
-        std::snprintf(content_type_out, static_cast<std::size_t>(content_type_capacity), "%s", mime.c_str());
+    if (is_get_request != 0) {
+        *descriptor_out = fd;
+    } else {
+        ::close(fd);
     }
     return 0;
 }
@@ -49,10 +74,11 @@ extern "C" std::int32_t heartstrings_swift_prepare_file_response(
 
 namespace {
 
-volatile std::sig_atomic_t g_shutdown_requested = 0;
+std::atomic<bool> g_shutdown_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
 void handle_signal(int) {
-    g_shutdown_requested = 1;
+    g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
 
 void print_usage(const char* argv0) {
@@ -443,14 +469,18 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    g_shutdown_requested = 0;
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
+    g_shutdown_requested.store(false, std::memory_order_relaxed);
+    struct sigaction sa{};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)::sigaction(SIGINT, &sa, nullptr);
+    (void)::sigaction(SIGTERM, &sa, nullptr);
 
     std::atomic<bool> shutdown_watcher_done{false};
     std::jthread shutdown_watcher([&instances, &shutdown_watcher_done]() {
         while (!shutdown_watcher_done.load(std::memory_order_acquire)) {
-            if (g_shutdown_requested != 0) {
+            if (g_shutdown_requested.load(std::memory_order_relaxed)) {
                 for (auto& instance : instances) {
                     instance.server->stop();
                 }
@@ -459,6 +489,16 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
     });
+    struct WatcherStopGuard {
+        std::atomic<bool>& done;
+        decltype(instances)& servers;
+        ~WatcherStopGuard() {
+            done.store(true, std::memory_order_release);
+            for (auto& instance : servers) {
+                instance.server->stop();
+            }
+        }
+    } watcher_guard{shutdown_watcher_done, instances};
 
     const ProjectVersionInfo version_info{};
     std::cout << "Heartstrings HTTP Server " << version_info.version << " "
@@ -488,7 +528,7 @@ int main(int argc, char* argv[]) {
             exit_code = 1;
         }
     } else {
-        std::vector<std::thread> workers;
+        std::vector<std::jthread> workers;
         workers.reserve(instances.size());
         for (auto& instance : instances) {
             workers.emplace_back([&instance, &exit_code, &error_mutex]() {
@@ -499,13 +539,7 @@ int main(int argc, char* argv[]) {
                 }
             });
         }
-        for (auto& worker : workers) {
-            if (worker.joinable()) {
-                worker.join();
-            }
-        }
     }
 
-    shutdown_watcher_done.store(true, std::memory_order_release);
     return exit_code.load();
 }

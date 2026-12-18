@@ -440,3 +440,33 @@ TEST(AuthTokenResolution, EnvTokenFailsClosedWhenUnsetOrEmptyAndAllowsExplicitNo
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST(ScriptCrudGatewayTest, DoesNotLeakParentEnvironmentSecrets) {
+    const auto dir = std::filesystem::temp_directory_path() / "heartstrings_script_env_test";
+    std::filesystem::create_directories(dir);
+    const auto script = dir / "check_env.sh";
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\n"
+            << "printf '{\"method\":\"%s\",\"secret\":\"%s\"}' "
+            << "\"$HEARTSTRINGS_METHOD\" \"${HEARTSTRINGS_TEST_SECRET_LEAK:-}\"\n";
+    }
+    ::chmod(script.c_str(), 0755);
+
+    ::setenv("HEARTSTRINGS_TEST_SECRET_LEAK", "super-secret-do-not-leak", 1);
+
+    auto gateway = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET", .route = "/api/env", .script_path = script}},
+        .auth_token = ""
+    });
+    ASSERT_TRUE(gateway.has_value()) << gateway.error();
+
+    const httpresponse resp = (*gateway)->handle(make_request("GET", "/api/env"));
+    ::unsetenv("HEARTSTRINGS_TEST_SECRET_LEAK");
+
+    EXPECT_EQ(resp.statusCode, 200);
+    EXPECT_EQ(resp.body, "{\"method\":\"GET\",\"secret\":\"\"}");
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

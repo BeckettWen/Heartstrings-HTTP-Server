@@ -43,7 +43,6 @@
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
 #include "../Subsystems/StateMachine.hpp"
-#include "../Subsystems/Aegis.hpp"
 #include "../Subsystems/ThreadPool.hpp"
 #include "../Subsystems/IPRateLimiter.hpp"
 #include "ApplicationHandler.hpp"
@@ -58,21 +57,18 @@ struct TLSConfiguration {
     bool enable_post_quantum = true;
 };
 
-// Owns one request's Aegis allocation. The normal allocator reads back whole
-// 1 MiB chunks, so the original byte count is retained to return only request data.
-class AegisHttpRequestStorage {
+// In-project request payload storage, replacing the legacy Aegis subsystem.
+class HttpRequestStorage {
 private:
-    Aegis_MemoryManager::Aegis_allocator memory_manager_;
     mutable std::mutex mutex_;
-    std::size_t allocation_index_ = 0;
-    std::size_t byte_count_ = 0;
+    std::vector<std::uint8_t> stored_bytes_;
     bool storage_attempted_ = false;
     bool storage_succeeded_ = false;
 
 public:
-    AegisHttpRequestStorage() = default;
-    AegisHttpRequestStorage(const AegisHttpRequestStorage&) = delete;
-    AegisHttpRequestStorage& operator=(const AegisHttpRequestStorage&) = delete;
+    HttpRequestStorage() = default;
+    HttpRequestStorage(const HttpRequestStorage&) = delete;
+    HttpRequestStorage& operator=(const HttpRequestStorage&) = delete;
 
     std::expected<void, std::string> store(const std::vector<std::uint8_t>& request_data) {
         std::lock_guard lock(mutex_);
@@ -82,12 +78,7 @@ public:
         storage_attempted_ = true;
 
         try {
-            allocation_index_ = memory_manager_.allocateMemory_Optimized(request_data.size());
-            auto write_result = memory_manager_.writeDataToMemory_Optimized(allocation_index_, request_data);
-            if (!write_result) {
-                return std::unexpected<std::string>(write_result.error());
-            }
-            byte_count_ = request_data.size();
+            stored_bytes_ = request_data;
             storage_succeeded_ = true;
             return {};
         } catch (const std::exception& error) {
@@ -102,25 +93,14 @@ public:
         }
 
         try {
-            auto stored_bytes = memory_manager_.readData_Optimized(allocation_index_);
-            if (!stored_bytes) {
-                return std::unexpected<std::string>(stored_bytes.error());
-            }
-            if (stored_bytes->size() < byte_count_) {
-                return std::unexpected<std::string>("Aegis returned fewer bytes than the request size");
-            }
-
-            std::vector<std::uint8_t> request_data;
-            request_data.reserve(byte_count_);
-            for (std::size_t index = 0; index < byte_count_; ++index) {
-                request_data.push_back(std::to_integer<std::uint8_t>((*stored_bytes)[index]));
-            }
-            return request_data;
+            return stored_bytes_;
         } catch (const std::exception& error) {
             return std::unexpected<std::string>(error.what());
         }
     }
 };
+
+using AegisHttpRequestStorage = HttpRequestStorage;
 
 class socket_native {
 private:
@@ -189,7 +169,6 @@ private:
     static constexpr std::size_t maximum_request_size_ = 16 * 1024 * 1024;
     static constexpr std::size_t default_maximum_connections_ = 128;
     static constexpr std::size_t default_memory_budget_ = 512 * 1024 * 1024;
-    static constexpr std::size_t aegis_memory_chunk_size_ = 1024 * 1024;
     static constexpr std::size_t file_transfer_chunk_size_ = 64 * 1024;
     static constexpr std::size_t maximum_events_ = 64;
     static constexpr uintptr_t response_ready_event_id_ = 1;
@@ -461,25 +440,11 @@ private:
 
     static std::optional<std::size_t> request_work_memory_estimate(std::size_t body_size) noexcept {
         if (body_size == 0) return 0;
-        if (body_size > std::numeric_limits<std::size_t>::max() - (aegis_memory_chunk_size_ - 1)) {
+        if (body_size > std::numeric_limits<std::size_t>::max() / 2) {
             return std::nullopt;
         }
-        const std::size_t chunks =
-            (body_size + aegis_memory_chunk_size_ - 1) / aegis_memory_chunk_size_;
-        if (chunks > std::numeric_limits<std::size_t>::max() / aegis_memory_chunk_size_) {
-            return std::nullopt;
-        }
-        const std::size_t aegis_bytes = chunks * aegis_memory_chunk_size_;
-        if (aegis_bytes > std::numeric_limits<std::size_t>::max() / 2) {
-            return std::nullopt;
-        }
-        const std::size_t fixed_aegis_bytes = 2 * aegis_bytes;
-        if (body_size > (std::numeric_limits<std::size_t>::max() - fixed_aegis_bytes) / 2) {
-            return std::nullopt;
-        }
-        // Covers the parsed body, Aegis's chunk allocation and readback vector,
-        // and the restored body while those allocations briefly overlap.
-        return body_size * 2 + fixed_aegis_bytes;
+        // Covers the stored body copy and the restored body while they briefly overlap.
+        return body_size * 2;
     }
 
     static std::size_t response_memory_estimate() noexcept {
@@ -821,7 +786,6 @@ private:
 
         const std::size_t consumed_bytes = parser.bytesConsumed();
         connection->request_read_started.reset();
-        dispatch_request(connection, std::move(*parsed_request));
         connection->memory_lease.release(parser_work_charge);
         connection->request_bytes.erase(
             connection->request_bytes.begin(),
@@ -831,6 +795,7 @@ private:
             connection->memory_lease.release(connection->request_buffer_charge);
             connection->request_buffer_charge = 0;
         }
+        dispatch_request(connection, std::move(*parsed_request));
     }
 
     bool append_request_data(
@@ -895,7 +860,10 @@ private:
                     return;
                 }
                 connection->last_activity = std::chrono::steady_clock::now();
-                if (!connection->request_in_flight) process_buffered_request(connection, false);
+                if (!connection->request_in_flight) {
+                    process_buffered_request(connection, false);
+                    if (!clients_.contains(connection->descriptor)) return;
+                }
                 continue;
             }
             if (bytes_read == 0) {
@@ -945,7 +913,10 @@ private:
                     return;
                 }
                 connection->last_activity = std::chrono::steady_clock::now();
-                if (!connection->request_in_flight) process_buffered_request(connection, false);
+                if (!connection->request_in_flight) {
+                    process_buffered_request(connection, false);
+                    if (!clients_.contains(connection->descriptor)) return;
+                }
                 if (SSL_pending(connection->ssl_session) > 0) continue;
                 continue;
             }

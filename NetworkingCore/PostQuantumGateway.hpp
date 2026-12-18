@@ -16,24 +16,30 @@
 
 // The module is loaded only when explicitly enabled. Loading a shared library
 // executes its code; the embedding application must trust the supplied path.
+struct HeartstringsPqBuffer {
+    std::uint8_t* data;
+    std::size_t len;
+    std::size_t capacity;
+};
+using HeartstringsPqCallback =
+    std::size_t (*)(void*, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t);
+
 #ifdef HEARTSTRINGS_PQ_STATIC
 extern "C" {
 std::uint32_t heartstrings_pq_abi_version();
 void* heartstrings_pq_new();
 void heartstrings_pq_free(void*);
-void heartstrings_pq_buffer_free(std::uint8_t*, std::size_t);
-bool heartstrings_pq_configuration(void*, void*);
-int heartstrings_pq_handle(void*, const char*, const std::uint8_t*, std::size_t, void*, void*, void*);
+void heartstrings_pq_buffer_free(HeartstringsPqBuffer);
+int heartstrings_pq_configuration(const void*, HeartstringsPqBuffer*);
+int heartstrings_pq_handle(const void*, const std::uint8_t*, std::size_t,
+                           const std::uint8_t*, std::size_t,
+                           HeartstringsPqCallback, void*, HeartstringsPqBuffer*);
 }
 #endif
 
 class PostQuantumGateway {
-    struct Buffer {
-        std::uint8_t* data;
-        std::size_t len;
-        std::size_t capacity;
-    };
-    using Callback = std::size_t (*)(void*, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t);
+    using Buffer = HeartstringsPqBuffer;
+    using Callback = HeartstringsPqCallback;
     using Version = std::uint32_t (*)();
     using New = void* (*)();
     using Free = void (*)(void*);
@@ -50,12 +56,16 @@ class PostQuantumGateway {
     Handle handle_ = nullptr;
     Heartstrings::EncryptedHandler handler_;
     std::string route_;
+    std::vector<std::uint8_t> cached_configuration_;
 
     static std::size_t invoke(void* context, const std::uint8_t* input, std::size_t size,
                               std::uint8_t* output, std::size_t capacity) noexcept {
         try {
             auto* self = static_cast<PostQuantumGateway*>(context);
-            std::vector<std::uint8_t> body(input, input + size);
+            std::vector<std::uint8_t> body;
+            if (size > 0 && input != nullptr) {
+                body.assign(input, input + size);
+            }
             auto result = self->handler_(body);
             if (result.size() > capacity) return std::numeric_limits<std::size_t>::max();
             if (!result.empty()) std::memcpy(output, result.data(), result.size());
@@ -101,9 +111,9 @@ public:
         auto version = &heartstrings_pq_abi_version;
         auto create = &heartstrings_pq_new;
         result->free_ = &heartstrings_pq_free;
-        result->buffer_free_ = reinterpret_cast<BufferFree>(&heartstrings_pq_buffer_free);
-        result->configuration_ = reinterpret_cast<Configuration>(&heartstrings_pq_configuration);
-        result->handle_ = reinterpret_cast<Handle>(&heartstrings_pq_handle);
+        result->buffer_free_ = &heartstrings_pq_buffer_free;
+        result->configuration_ = &heartstrings_pq_configuration;
+        result->handle_ = &heartstrings_pq_handle;
 #else
         result->library_ = dlopen(module.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!result->library_) {
@@ -124,6 +134,21 @@ public:
         }
         result->gateway_ = create();
         if (!result->gateway_) return std::unexpected<std::string>("Could not initialize post-quantum module");
+        {
+            Buffer cfg{};
+            if (!result->configuration_(result->gateway_, &cfg)) {
+                return std::unexpected<std::string>("Could not get gateway configuration");
+            }
+            try {
+                if (cfg.len > 0 && cfg.data != nullptr) {
+                    result->cached_configuration_.assign(cfg.data, cfg.data + cfg.len);
+                }
+            } catch (...) {
+                result->buffer_free_(cfg);
+                throw;
+            }
+            result->buffer_free_(cfg);
+        }
         result->handler_ = std::move(handler);
         result->route_ = std::move(route);
         return result;
@@ -132,29 +157,28 @@ public:
     const std::string& route() const noexcept { return route_; }
 
     std::expected<std::vector<std::uint8_t>, std::string> configuration() const {
-        Buffer out{};
-        if (!configuration_(gateway_, &out)) return std::unexpected<std::string>("Could not get gateway configuration");
-        std::vector<std::uint8_t> result;
-        try {
-            result.assign(out.data, out.data + out.len);
-        } catch (...) {
-            buffer_free_(out);
-            throw;
-        }
-        buffer_free_(out);
-        return result;
+        return cached_configuration_;
     }
 
     std::expected<std::vector<std::uint8_t>, std::string> handle(const std::vector<std::uint8_t>& body) {
         Buffer out{};
-        if (body.empty() || !handle_(gateway_, body.data(), body.size(),
+        if (body.empty()) {
+            return std::unexpected<std::string>("Invalid encrypted request");
+        }
+        const int status = handle_(gateway_, body.data(), body.size(),
                 reinterpret_cast<const std::uint8_t*>(route_.data()), route_.size(),
-                invoke, this, &out)) {
+                invoke, this, &out);
+        if (status == -2) {
+            return std::unexpected<std::string>("Post-quantum replay capacity reached");
+        }
+        if (status != 1) {
             return std::unexpected<std::string>("Invalid encrypted request");
         }
         std::vector<std::uint8_t> result;
         try {
-            result.assign(out.data, out.data + out.len);
+            if (out.len > 0 && out.data != nullptr) {
+                result.assign(out.data, out.data + out.len);
+            }
         } catch (...) {
             buffer_free_(out);
             throw;

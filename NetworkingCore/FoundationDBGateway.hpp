@@ -251,8 +251,8 @@ public:
     FnFutureGetKeyValueArray future_get_keyvalue_array = nullptr;
     FnFutureDestroy future_destroy = nullptr;
 
-    static FoundationDBRuntime& instance() {
-        static FoundationDBRuntime runtime;
+    static std::shared_ptr<FoundationDBRuntime> instance() {
+        static std::shared_ptr<FoundationDBRuntime> runtime(new FoundationDBRuntime());
         return runtime;
     }
 
@@ -262,84 +262,92 @@ public:
         std::lock_guard lock(mutex_);
         if (initialized_) return {};
 
-        std::vector<std::filesystem::path> candidates;
-        if (!explicit_library.empty()) {
-            candidates.push_back(explicit_library);
-        } else {
-            // 1. Bundled FoundationDB library shipped alongside Heartstrings
-#if defined(__APPLE__)
-            constexpr const char* lib_name = "libfdb_c.dylib";
-#else
-            constexpr const char* lib_name = "libfdb_c.so";
-#endif
-            std::error_code ec;
-            const auto cwd = std::filesystem::current_path(ec);
-            if (!ec) {
-                candidates.push_back(cwd / "foundationdb" / "lib" / lib_name);
-                candidates.push_back(cwd / "FoundationDB" / "lib" / lib_name);
-            }
-            candidates.push_back(std::filesystem::path("/usr/local/lib") / lib_name);
-            candidates.push_back(std::filesystem::path("/opt/homebrew/lib") / lib_name);
-            candidates.push_back(std::filesystem::path(lib_name));
-        }
-
-        std::string last_error;
-        for (const auto& candidate : candidates) {
-            void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (handle) {
-                library_ = handle;
-                loaded_library_path_ = candidate;
-                break;
-            }
-            const char* err = dlerror();
-            last_error = err ? err : "unknown dlopen error";
-        }
-
         if (!library_) {
-            return std::unexpected<std::string>(
-                "Could not load Apple FoundationDB client library (libfdb_c): " + last_error);
+            std::vector<std::filesystem::path> candidates;
+            if (!explicit_library.empty()) {
+                candidates.push_back(explicit_library);
+            } else {
+                // 1. Bundled FoundationDB library shipped alongside Heartstrings
+#if defined(__APPLE__)
+                constexpr const char* lib_name = "libfdb_c.dylib";
+#else
+                constexpr const char* lib_name = "libfdb_c.so";
+#endif
+                std::error_code ec;
+                const auto cwd = std::filesystem::current_path(ec);
+                if (!ec) {
+                    candidates.push_back(cwd / "foundationdb" / "lib" / lib_name);
+                    candidates.push_back(cwd / "FoundationDB" / "lib" / lib_name);
+                }
+                candidates.push_back(std::filesystem::path("/usr/local/lib") / lib_name);
+                candidates.push_back(std::filesystem::path("/opt/homebrew/lib") / lib_name);
+                candidates.push_back(std::filesystem::path(lib_name));
+            }
+
+            std::string last_error;
+            for (const auto& candidate : candidates) {
+                void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (handle) {
+                    library_ = handle;
+                    loaded_library_path_ = candidate;
+                    break;
+                }
+                const char* err = dlerror();
+                last_error = err ? err : "unknown dlopen error";
+            }
+
+            if (!library_) {
+                return std::unexpected<std::string>(
+                    "Could not load Apple FoundationDB client library (libfdb_c): " + last_error);
+            }
+
+            auto load_sym = [&](auto& fn, const char* name) -> bool {
+                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(library_, name));
+                return fn != nullptr;
+            };
+
+            const bool symbols_ok =
+                load_sym(select_api_version_impl, "fdb_select_api_version_impl") &&
+                load_sym(get_error, "fdb_get_error") &&
+                load_sym(setup_network, "fdb_setup_network") &&
+                load_sym(run_network, "fdb_run_network") &&
+                load_sym(stop_network, "fdb_stop_network") &&
+                load_sym(create_database, "fdb_create_database") &&
+                load_sym(database_destroy, "fdb_database_destroy") &&
+                load_sym(database_create_transaction, "fdb_database_create_transaction") &&
+                load_sym(transaction_destroy, "fdb_transaction_destroy") &&
+                load_sym(transaction_set_option, "fdb_transaction_set_option") &&
+                load_sym(transaction_get, "fdb_transaction_get") &&
+                load_sym(transaction_get_range, "fdb_transaction_get_range") &&
+                load_sym(transaction_set, "fdb_transaction_set") &&
+                load_sym(transaction_clear, "fdb_transaction_clear") &&
+                load_sym(transaction_commit, "fdb_transaction_commit") &&
+                load_sym(transaction_on_error, "fdb_transaction_on_error") &&
+                load_sym(future_block_until_ready, "fdb_future_block_until_ready") &&
+                load_sym(future_get_error, "fdb_future_get_error") &&
+                load_sym(future_get_value, "fdb_future_get_value") &&
+                load_sym(future_get_keyvalue_array, "fdb_future_get_keyvalue_array") &&
+                load_sym(future_destroy, "fdb_future_destroy");
+
+            if (!symbols_ok) {
+                dlclose(library_);
+                library_ = nullptr;
+                return std::unexpected<std::string>(
+                    "FoundationDB library '" + loaded_library_path_.string() +
+                    "' is missing required C API symbols");
+            }
         }
 
-        auto load_sym = [&](auto& fn, const char* name) -> bool {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(library_, name));
-            return fn != nullptr;
-        };
-
-        const bool symbols_ok =
-            load_sym(select_api_version_impl, "fdb_select_api_version_impl") &&
-            load_sym(get_error, "fdb_get_error") &&
-            load_sym(setup_network, "fdb_setup_network") &&
-            load_sym(run_network, "fdb_run_network") &&
-            load_sym(stop_network, "fdb_stop_network") &&
-            load_sym(create_database, "fdb_create_database") &&
-            load_sym(database_destroy, "fdb_database_destroy") &&
-            load_sym(database_create_transaction, "fdb_database_create_transaction") &&
-            load_sym(transaction_destroy, "fdb_transaction_destroy") &&
-            load_sym(transaction_set_option, "fdb_transaction_set_option") &&
-            load_sym(transaction_get, "fdb_transaction_get") &&
-            load_sym(transaction_get_range, "fdb_transaction_get_range") &&
-            load_sym(transaction_set, "fdb_transaction_set") &&
-            load_sym(transaction_clear, "fdb_transaction_clear") &&
-            load_sym(transaction_commit, "fdb_transaction_commit") &&
-            load_sym(transaction_on_error, "fdb_transaction_on_error") &&
-            load_sym(future_block_until_ready, "fdb_future_block_until_ready") &&
-            load_sym(future_get_error, "fdb_future_get_error") &&
-            load_sym(future_get_value, "fdb_future_get_value") &&
-            load_sym(future_get_keyvalue_array, "fdb_future_get_keyvalue_array") &&
-            load_sym(future_destroy, "fdb_future_destroy");
-
-        if (!symbols_ok) {
-            dlclose(library_);
-            library_ = nullptr;
-            return std::unexpected<std::string>(
-                "FoundationDB library '" + loaded_library_path_.string() +
-                "' is missing required C API symbols");
-        }
-
-        if (const fdb_error_t err = select_api_version_impl(api_version, api_version); err != 0) {
-            return std::unexpected<std::string>(
-                std::string("fdb_select_api_version(") + std::to_string(api_version) + ") failed: " +
-                error_string(err));
+        if (!api_version_selected_) {
+            if (const fdb_error_t err = select_api_version_impl(api_version, api_version); err != 0) {
+                const std::string msg = error_string(err);
+                dlclose(library_);
+                library_ = nullptr;
+                return std::unexpected<std::string>(
+                    std::string("fdb_select_api_version(") + std::to_string(api_version) + ") failed: " +
+                    msg);
+            }
+            api_version_selected_ = true;
         }
 
         if (const fdb_error_t err = setup_network(); err != 0) {
@@ -380,6 +388,7 @@ private:
 
     std::mutex mutex_;
     bool initialized_ = false;
+    bool api_version_selected_ = false;
     void* library_ = nullptr;
     std::filesystem::path loaded_library_path_;
     std::thread network_thread_;
@@ -402,8 +411,8 @@ public:
             return std::unexpected<std::string>(resolved_token.error());
         }
 
-        auto& runtime = FoundationDBRuntime::instance();
-        if (auto init = runtime.ensure_initialized(config.library_path, config.api_version); !init) {
+        auto runtime = FoundationDBRuntime::instance();
+        if (auto init = runtime->ensure_initialized(config.library_path, config.api_version); !init) {
             return std::unexpected<std::string>(init.error());
         }
 
@@ -411,12 +420,13 @@ public:
         const char* cluster_path = config.cluster_file.empty()
             ? nullptr
             : config.cluster_file.c_str();
-        if (const auto err = runtime.create_database(cluster_path, &db); err != 0 || !db) {
+        if (const auto err = runtime->create_database(cluster_path, &db); err != 0 || !db) {
             return std::unexpected<std::string>(
-                "fdb_create_database failed: " + runtime.error_string(err));
+                "fdb_create_database failed: " + runtime->error_string(err));
         }
 
         auto gateway = std::shared_ptr<FoundationDBGateway>(new FoundationDBGateway());
+        gateway->runtime_ = std::move(runtime);
         gateway->db_ = db;
         gateway->route_ = std::move(config.route);
         gateway->key_prefix_ = std::move(config.key_prefix);
@@ -426,8 +436,8 @@ public:
     }
 
     ~FoundationDBGateway() {
-        if (db_) {
-            FoundationDBRuntime::instance().database_destroy(db_);
+        if (db_ && runtime_) {
+            runtime_->database_destroy(db_);
             db_ = nullptr;
         }
     }
@@ -514,6 +524,7 @@ public:
 private:
     FoundationDBGateway() = default;
 
+    std::shared_ptr<FoundationDBRuntime> runtime_;
     FoundationDBRuntime::FDBDatabase* db_ = nullptr;
     std::string route_;
     std::string key_prefix_;
@@ -533,7 +544,7 @@ private:
 
     template <typename Fn>
     std::expected<void, std::string> run_transaction(Fn&& fn) const {
-        auto& rt = FoundationDBRuntime::instance();
+        auto& rt = *runtime_;
         FoundationDBRuntime::FDBTransaction* tr = nullptr;
         if (const auto err = rt.database_create_transaction(db_, &tr); err != 0 || !tr) {
             return std::unexpected<std::string>(

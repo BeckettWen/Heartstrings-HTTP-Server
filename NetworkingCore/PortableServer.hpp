@@ -304,9 +304,24 @@ private:
         }
     }
 
-    static ssize_t read_client(int descriptor, SSL* session, void* buffer, std::size_t size) {
+    enum class IoWaitDirection { None, Read, Write };
+
+    ssize_t read_client(
+        int descriptor,
+        SSL* session,
+        void* buffer,
+        std::size_t size,
+        std::optional<std::chrono::steady_clock::time_point> deadline) const {
         if (session == nullptr) return recv(descriptor, buffer, size, 0);
         while (true) {
+            if (stop_requested_.load()) {
+                errno = EAGAIN;
+                return -1;
+            }
+            if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+                errno = EAGAIN;
+                return -1;
+            }
             const int result = SSL_read(
                 session, buffer, static_cast<int>(std::min<std::size_t>(size, INT32_MAX)));
             if (result > 0) return result;
@@ -314,8 +329,19 @@ private:
             if (ssl_error == SSL_ERROR_ZERO_RETURN) return 0;
             if (ssl_error == SSL_ERROR_SYSCALL && errno == EINTR) return -1;
             if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE) {
+                int wait_ms = 250;
+                if (deadline) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= *deadline) {
+                        errno = EAGAIN;
+                        return -1;
+                    }
+                    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        *deadline - now).count();
+                    wait_ms = static_cast<int>(std::clamp<long long>(rem, 1, 250));
+                }
                 const short events = ssl_error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-                if (wait_for_socket(descriptor, events, 1000)) continue;
+                if (wait_for_socket(descriptor, events, wait_ms)) continue;
                 errno = EAGAIN;
                 return -1;
             }
@@ -327,50 +353,72 @@ private:
     }
 
     static ssize_t write_client(
-        int descriptor, SSL* session, const void* buffer, std::size_t size) {
+        int descriptor,
+        SSL* session,
+        const void* buffer,
+        std::size_t size,
+        IoWaitDirection& wait_dir) {
+        wait_dir = IoWaitDirection::None;
         if (session == nullptr) {
 #if defined(MSG_NOSIGNAL)
-            return send(descriptor, buffer, size, MSG_NOSIGNAL);
+            const ssize_t n = send(descriptor, buffer, size, MSG_NOSIGNAL);
 #else
-            return send(descriptor, buffer, size, 0);
+            const ssize_t n = send(descriptor, buffer, size, 0);
 #endif
+            if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                wait_dir = IoWaitDirection::Write;
+            }
+            return n;
         }
-        while (true) {
-            const int result = SSL_write(
-                session, buffer, static_cast<int>(std::min<std::size_t>(size, INT32_MAX)));
-            if (result > 0) return result;
-            const int ssl_error = SSL_get_error(session, result);
-            if (ssl_error == SSL_ERROR_ZERO_RETURN) {
-                errno = EPIPE;
-                return -1;
-            }
-            if (ssl_error == SSL_ERROR_SYSCALL && errno == EINTR) return -1;
-            if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE) {
-                const short events = ssl_error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-                if (wait_for_socket(descriptor, events, 1000)) continue;
-                errno = EAGAIN;
-                return -1;
-            }
-            if (ssl_error != SSL_ERROR_SYSCALL || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-                errno = EIO;
-            }
+        const int result = SSL_write(
+            session, buffer, static_cast<int>(std::min<std::size_t>(size, INT32_MAX)));
+        if (result > 0) return result;
+        const int ssl_error = SSL_get_error(session, result);
+        if (ssl_error == SSL_ERROR_ZERO_RETURN) {
+            errno = EPIPE;
             return -1;
         }
+        if (ssl_error == SSL_ERROR_SYSCALL && errno == EINTR) return -1;
+        if (ssl_error == SSL_ERROR_WANT_READ) {
+            wait_dir = IoWaitDirection::Read;
+            errno = EAGAIN;
+            return -1;
+        }
+        if (ssl_error == SSL_ERROR_WANT_WRITE) {
+            wait_dir = IoWaitDirection::Write;
+            errno = EAGAIN;
+            return -1;
+        }
+        if (ssl_error != SSL_ERROR_SYSCALL || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            errno = EIO;
+        } else {
+            wait_dir = IoWaitDirection::Write;
+        }
+        return -1;
     }
 
-    static bool send_all(int descriptor, SSL* session, const void* data, std::size_t size) {
+    bool send_all(int descriptor, SSL* session, const void* data, std::size_t size) const {
         const auto* bytes = static_cast<const std::uint8_t*>(data);
         std::size_t offset = 0;
+        const auto write_deadline = std::chrono::steady_clock::now() +
+            std::max(request_read_timeout_, std::chrono::milliseconds(30000));
         while (offset < size) {
+            IoWaitDirection wait_dir = IoWaitDirection::None;
             const ssize_t written = write_client(
-                descriptor, session, bytes + offset, size - offset);
+                descriptor, session, bytes + offset, size - offset, wait_dir);
             if (written > 0) {
                 offset += static_cast<std::size_t>(written);
                 continue;
             }
             if (written == -1 && errno == EINTR) continue;
-            if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-                wait_for_socket(descriptor, POLLOUT, 1000)) {
+            if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= write_deadline) return false;
+                const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    write_deadline - now).count();
+                const int wait_ms = static_cast<int>(std::clamp<long long>(remaining_ms, 1, 500));
+                const short events = wait_dir == IoWaitDirection::Read ? POLLIN : POLLOUT;
+                (void)wait_for_socket(descriptor, events, wait_ms);
                 continue;
             }
             return false;
@@ -715,8 +763,7 @@ private:
             if (session == nullptr || SSL_set_fd(session, descriptor) != 1 ||
                 !complete_tls_handshake(descriptor, session)) {
                 if (session != nullptr) SSL_free(session);
-                close(descriptor);
-                forget_client(descriptor);
+                close_and_forget_client(descriptor, false);
                 return;
             }
         }
@@ -855,8 +902,11 @@ private:
                 }
             }
 
+            const auto read_deadline = request_started
+                ? std::optional(*request_started + request_read_timeout_)
+                : std::optional(last_activity + keep_alive_idle_timeout_);
             const ssize_t bytes_read = read_client(
-                descriptor, session, read_buffer.data(), read_buffer.size());
+                descriptor, session, read_buffer.data(), read_buffer.size(), read_deadline);
             if (bytes_read > 0) {
                 if (request_bytes.empty()) request_started = std::chrono::steady_clock::now();
                 const auto read_count = static_cast<std::size_t>(bytes_read);
@@ -898,16 +948,18 @@ private:
             (void)SSL_shutdown(session);
             SSL_free(session);
         }
-        shutdown(descriptor, SHUT_RDWR);
-        close(descriptor);
-        forget_client(descriptor);
+        close_and_forget_client(descriptor, true);
     }
 
-    void forget_client(int descriptor) {
+    void close_and_forget_client(int descriptor, bool send_shutdown) {
         {
             std::lock_guard lock(clients_mutex_);
             active_sockets_.erase(descriptor);
         }
+        if (send_shutdown) {
+            shutdown(descriptor, SHUT_RDWR);
+        }
+        close(descriptor);
         active_connections_.fetch_sub(1);
     }
 
@@ -945,17 +997,31 @@ private:
                 std::lock_guard lock(clients_mutex_);
                 active_sockets_.insert(descriptor);
             }
+            struct AcceptRollbackGuard {
+                socket_native* self;
+                int fd;
+                bool active = true;
+                ~AcceptRollbackGuard() {
+                    if (active) {
+                        self->close_and_forget_client(fd, false);
+                    }
+                }
+            } rollback_guard{this, descriptor, true};
+
             const std::string ip_address = format_peer_address(client_address);
             auto finished = std::make_shared<std::atomic<bool>>(false);
+            client_threads_.reserve(client_threads_.size() + 1);
+            std::jthread worker([this, descriptor, use_tls, ip_address, finished] {
+                struct FinishGuard {
+                    std::shared_ptr<std::atomic<bool>> flag;
+                    ~FinishGuard() { flag->store(true, std::memory_order_release); }
+                } guard{finished};
+                serve_client(descriptor, use_tls, ip_address);
+            });
+            rollback_guard.active = false;
             client_threads_.push_back(ClientWorker{
-                .finished = finished,
-                .thread = std::jthread([this, descriptor, use_tls, ip_address, finished] {
-                    struct FinishGuard {
-                        std::shared_ptr<std::atomic<bool>> flag;
-                        ~FinishGuard() { flag->store(true, std::memory_order_release); }
-                    } guard{finished};
-                    serve_client(descriptor, use_tls, ip_address);
-                })
+                .finished = std::move(finished),
+                .thread = std::move(worker)
             });
             worker_thread_count_.store(client_threads_.size(), std::memory_order_relaxed);
         }
@@ -974,6 +1040,14 @@ public:
 
     ~socket_native() {
         stop();
+        {
+            std::lock_guard lock(clients_mutex_);
+            for (const int descriptor : active_sockets_) {
+                shutdown(descriptor, SHUT_RDWR);
+            }
+        }
+        client_threads_.clear();
+        worker_thread_count_.store(0, std::memory_order_relaxed);
         if (listener_socket_ >= 0) close(listener_socket_);
         if (tls_listener_socket_ >= 0) close(tls_listener_socket_);
         if (tls_context_ != nullptr) SSL_CTX_free(tls_context_);

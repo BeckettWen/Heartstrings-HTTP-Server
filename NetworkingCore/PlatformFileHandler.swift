@@ -20,7 +20,7 @@ public func heartstringsSwiftPrepareFileResponse(
     }
     contentTypeOut[0] = 0
 
-    let descriptor = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+    let descriptor = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
     if descriptor == -1 {
         return errno == ENOENT || errno == ENOTDIR ? 1 : 3
     }

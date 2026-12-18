@@ -186,3 +186,18 @@ TEST(ThreadPoolShutdownBugfix, RapidConcurrentShutdownJoinsAllWorkersSafely) {
         EXPECT_EQ(completed.load(), 8);
     }
 }
+
+#if defined(__APPLE__)
+TEST(HttpRequestStorageBugfix, StoresRetrievesAndRejectsDuplicateStore) {
+    HttpRequestStorage storage;
+    EXPECT_FALSE(storage.retrieve().has_value());
+
+    const std::vector<std::uint8_t> payload{'H', 'e', 'a', 'r', 't', 's', 't', 'r', 'i', 'n', 'g', 's'};
+    ASSERT_TRUE(storage.store(payload).has_value());
+    EXPECT_FALSE(storage.store(payload).has_value());
+
+    auto restored = storage.retrieve();
+    ASSERT_TRUE(restored.has_value()) << restored.error();
+    EXPECT_EQ(*restored, payload);
+}
+#endif
