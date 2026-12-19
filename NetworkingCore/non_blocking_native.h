@@ -135,6 +135,9 @@ private:
         std::size_t response_memory_charge = 0;
         std::string response_version = "HTTP/1.1";
         std::vector<std::uint8_t> request_bytes;
+        std::size_t scanned_for_header_end = 0;
+        std::optional<std::size_t> header_end;
+        std::optional<std::size_t> expected_request_bytes;
         std::optional<std::chrono::steady_clock::time_point> request_read_started;
         std::vector<std::uint8_t> response_bytes;
         std::size_t response_offset = 0;
@@ -615,19 +618,22 @@ private:
     void dispatch_request(
         const std::shared_ptr<client_connection>& connection,
         HTTPRequest request) {
-        if (!ip_rate_limiter_.reserve(connection->ip_address)) {
+        const auto rate_reservation = ip_rate_limiter_.reserve_with_epoch(connection->ip_address);
+        if (!rate_reservation) {
             enqueue_immediate_response(connection,
                 httpresponse{
                     .statusCode = 429,
                     .statusReason = "Too Many Requests",
                     .headers = {
                         {"Content-Type", "text/plain; charset=utf-8"},
-                        {"Retry-After", "15"}
+                        {"Retry-After", std::to_string(ip_rate_limiter_.window_duration_value().count())}
                     },
-                    .body = "Too Many Requests"
+                    .body = "Too Many Requests",
+                    .suppressBody = request.method == "HEAD"
                 }, false);
             return;
         }
+        const std::uint64_t rate_epoch = rate_reservation->epoch;
 
         auto request_charge = request_work_memory_estimate(request.body.size());
         const bool encrypted_request = request.method == "POST" &&
@@ -642,20 +648,21 @@ private:
             }
         }
         if (!request_charge || !connection->memory_lease.try_reserve(*request_charge)) {
-            ip_rate_limiter_.release_reservation(connection->ip_address);
+            ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
             enqueue_immediate_response(connection,
                 httpresponse{
                     .statusCode = 503,
                     .statusReason = "Service Unavailable",
                     .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                    .body = "Memory budget exhausted"
+                    .body = "Memory budget exhausted",
+                    .suppressBody = request.method == "HEAD"
                 }, true);
             return;
         }
 
         if (!transition_to_keep_alive(connection)) {
             connection->memory_lease.release(*request_charge);
-            ip_rate_limiter_.release_reservation(connection->ip_address);
+            ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
             close_client(connection->descriptor);
             return;
         }
@@ -667,7 +674,7 @@ private:
 
         auto submission = request_task_pool_.Insert_Into_thread_pool(
             [this, connection, request = std::move(request), encrypted_request,
-             request_memory_charge = *request_charge]() mutable {
+             request_memory_charge = *request_charge, rate_epoch]() mutable {
                 httpresponse response;
                 std::optional<StreamedFileBody> response_file;
                 std::size_t response_memory_charge = 0;
@@ -681,36 +688,15 @@ private:
                             .statusCode = 503,
                             .statusReason = "Service Unavailable",
                             .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                            .body = "Memory budget exhausted"
+                            .body = "Memory budget exhausted",
+                            .suppressBody = request.method == "HEAD"
                         };
                     } else {
                         response_memory_charge = estimated_response_charge;
-                        AegisHttpRequestStorage request_body_storage;
-                        auto stored_body = request_body_storage.store(request.body);
-                        if (!stored_body) {
-                            response = httpresponse{
-                                .statusCode = 500,
-                                .statusReason = "Internal Server Error",
-                                .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                                .body = "Request storage failed"
-                            };
-                        } else {
-                            auto restored_body = request_body_storage.retrieve();
-                            if (!restored_body) {
-                                response = httpresponse{
-                                    .statusCode = 500,
-                                    .statusReason = "Internal Server Error",
-                                    .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                                    .body = "Request storage failed"
-                                };
-                            } else {
-                                request.body = std::move(*restored_body);
-                                ApplicationResponse application_response =
-                                    application_handler_.handle(request);
-                                response = std::move(application_response.response);
-                                response_file = std::move(application_response.file);
-                            }
-                        }
+                        ApplicationResponse application_response =
+                            application_handler_.handle(request);
+                        response = std::move(application_response.response);
+                        response_file = std::move(application_response.file);
                     }
                 } catch (...) {
                     response_file.reset();
@@ -728,7 +714,7 @@ private:
 
                 connection->memory_lease.release(request_memory_charge);
                 if (!IPRateLimiter::is_success_status(response.statusCode)) {
-                    ip_rate_limiter_.release_reservation(connection->ip_address);
+                    ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
                 }
                 enqueue_response_completion(
                     connection, std::move(response), response_memory_charge,
@@ -737,7 +723,7 @@ private:
 
         if (!submission) {
             connection->memory_lease.release(*request_charge);
-            ip_rate_limiter_.release_reservation(connection->ip_address);
+            ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
             connection->close_after_response = true;
             enqueue_response_completion(connection, httpresponse{
                 .statusCode = 503,
@@ -750,14 +736,80 @@ private:
         client_request_tasks_.push_back(*submission);
     }
 
+    static std::optional<std::size_t> peek_content_length_total(
+        std::span<const std::uint8_t> buf, std::size_t hdr_end) noexcept {
+        std::string_view headers(
+            reinterpret_cast<const char*>(buf.data()), hdr_end);
+        std::size_t pos = headers.find("\r\n");
+        if (pos == std::string_view::npos) return std::nullopt;
+        pos += 2;
+        while (pos < hdr_end) {
+            const std::size_t line_end = headers.find("\r\n", pos);
+            if (line_end == std::string_view::npos || line_end == pos) break;
+            const std::string_view line = headers.substr(pos, line_end - pos);
+            pos = line_end + 2;
+            const std::size_t colon = line.find(':');
+            if (colon == std::string_view::npos) continue;
+            const std::string_view name = line.substr(0, colon);
+            if (name.size() == 17 &&
+                (name[0] == 't' || name[0] == 'T') &&
+                (name[8] == '-')) {
+                return std::nullopt;
+            }
+            if (name.size() != 14) continue;
+            constexpr std::string_view cl_lower = "content-length";
+            bool match = true;
+            for (std::size_t i = 0; i < 14; ++i) {
+                if (std::tolower(static_cast<unsigned char>(name[i])) != cl_lower[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+            std::string_view val = line.substr(colon + 1);
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+            std::size_t len = 0;
+            const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), len);
+            if (ec != std::errc{} || ptr != val.data() + val.size()) return std::nullopt;
+            if (len > std::numeric_limits<std::size_t>::max() - hdr_end) return std::nullopt;
+            return hdr_end + len;
+        }
+        return hdr_end;
+    }
+
     void process_buffered_request(
         const std::shared_ptr<client_connection>& connection,
         bool peer_closed) {
         if (connection->request_in_flight || !connection->response_bytes.empty()) return;
         if (connection->request_bytes.empty()) {
             connection->request_read_started.reset();
+            connection->scanned_for_header_end = 0;
+            connection->header_end.reset();
+            connection->expected_request_bytes.reset();
             if (peer_closed) close_client(connection->descriptor);
             return;
+        }
+
+        // Incremental header-end + Content-Length fast path avoids O(N^2) re-parsing.
+        if (!peer_closed) {
+            if (!connection->header_end) {
+                connection->header_end = HTTPParser::find_header_end(
+                    connection->request_bytes, connection->scanned_for_header_end);
+                connection->scanned_for_header_end = connection->request_bytes.size();
+                if (!connection->header_end) {
+                    if (connection->request_bytes.size() <= HTTPParser::default_maximum_header_size) {
+                        return;
+                    }
+                } else {
+                    connection->expected_request_bytes = peek_content_length_total(
+                        connection->request_bytes, *connection->header_end);
+                }
+            }
+            if (connection->header_end && connection->expected_request_bytes &&
+                connection->request_bytes.size() < *connection->expected_request_bytes) {
+                return;
+            }
         }
 
         const std::size_t parser_work_charge = connection->request_bytes.size();
@@ -765,12 +817,15 @@ private:
             close_client(connection->descriptor);
             return;
         }
-        HTTPParser parser(connection->request_bytes);
+        HTTPParser parser(std::span<const std::uint8_t>(connection->request_bytes));
         auto parsed_request = parser.parse();
         if (!parsed_request) {
             connection->memory_lease.release(parser_work_charge);
             if (parsed_request.error() == HTTPParserError::UnexpectedEOF && !peer_closed) return;
             connection->request_read_started.reset();
+            connection->scanned_for_header_end = 0;
+            connection->header_end.reset();
+            connection->expected_request_bytes.reset();
 
             httpSerializer serializer;
             const auto [status_code, reason] = serializer.findTextWithCode(parsed_request.error());
@@ -786,6 +841,9 @@ private:
 
         const std::size_t consumed_bytes = parser.bytesConsumed();
         connection->request_read_started.reset();
+        connection->scanned_for_header_end = 0;
+        connection->header_end.reset();
+        connection->expected_request_bytes.reset();
         connection->memory_lease.release(parser_work_charge);
         connection->request_bytes.erase(
             connection->request_bytes.begin(),
@@ -817,6 +875,7 @@ private:
             const std::size_t actual_growth = connection->request_bytes.capacity() - old_capacity;
             if (actual_growth > reserved_bytes &&
                 !connection->memory_lease.try_reserve(actual_growth - reserved_bytes)) {
+                connection->memory_lease.release(reserved_bytes);
                 return false;
             }
             if (actual_growth < reserved_bytes) {
@@ -1430,6 +1489,7 @@ public:
 
     void stop() noexcept {
         stop_requested_.store(true);
+        trigger_response_ready_event();
     }
 
     int port() const noexcept {

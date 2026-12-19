@@ -108,6 +108,40 @@ protected:
         return value;
     }
 
+    static bool is_valid_token(std::string_view value) noexcept {
+        if (value.empty()) return false;
+        for (const char ch : value) {
+            const auto byte = static_cast<unsigned char>(ch);
+            const bool valid =
+                (byte >= '0' && byte <= '9') ||
+                (byte >= 'A' && byte <= 'Z') ||
+                (byte >= 'a' && byte <= 'z') ||
+                ch == '!' || ch == '#' || ch == '$' || ch == '%' || ch == '&' ||
+                ch == '\'' || ch == '*' || ch == '+' || ch == '-' || ch == '.' ||
+                ch == '^' || ch == '_' || ch == '`' || ch == '|' || ch == '~';
+            if (!valid) return false;
+        }
+        return true;
+    }
+
+    static bool is_valid_http_version(std::string_view version) noexcept {
+        if (version.size() < 5 || !version.starts_with("HTTP/")) return false;
+        for (const char ch : version) {
+            const auto byte = static_cast<unsigned char>(ch);
+            if (byte <= 0x20 || byte >= 0x7f) return false;
+        }
+        return true;
+    }
+
+    static bool is_valid_field_or_reason(std::string_view value) noexcept {
+        for (const char ch : value) {
+            const auto byte = static_cast<unsigned char>(ch);
+            if (byte == '\r' || byte == '\n' || byte == '\0') return false;
+            if ((byte < 0x20 && byte != '\t') || byte == 0x7f) return false;
+        }
+        return true;
+    }
+
 public:
     std::vector<std::uint8_t> buffer;
 
@@ -117,47 +151,104 @@ public:
         return serializedHTTPRequest;
     }
 
+    const std::vector<std::uint8_t>& SerializedBytes() const noexcept {
+        return serializedHTTPRequest;
+    }
+
+    std::vector<std::uint8_t> TakeSerializedResult() noexcept {
+        return std::move(serializedHTTPRequest);
+    }
+
     std::expected<void, std::string> Serialize(const httpresponse& response) {
         serializedHTTPRequest.clear();
+
+        if (response.statusCode < 100 || response.statusCode > 999) {
+            return std::unexpected<std::string>("Invalid HTTP status code");
+        }
 
         std::string reason = response.statusReason;
         if (reason.empty()) {
             const auto known_status = statusCodeToText.find(response.statusCode);
             reason = known_status == statusCodeToText.end() ? "Unknown" : known_status->second;
         }
+        if (!is_valid_field_or_reason(reason)) {
+            return std::unexpected<std::string>("Invalid characters in HTTP status reason");
+        }
 
         const std::string version = response.httpVersion.empty() ? "HTTP/1.1" : response.httpVersion;
-        const std::string status_line = version + " " + std::to_string(response.statusCode) +
-            " " + reason + universalCode;
-        serializedHTTPRequest.insert(serializedHTTPRequest.end(), status_line.begin(), status_line.end());
+        if (!is_valid_http_version(version)) {
+            return std::unexpected<std::string>("Invalid HTTP version");
+        }
 
-        std::map<std::string, std::string> ordered_headers;
+        // Case-insensitive header map: normalized lowercase key -> {wire name, value}.
+        std::map<std::string, std::pair<std::string, std::string>> ordered_headers;
         bool has_connection_header = false;
         bool has_date_header = false;
+        bool has_transfer_encoding = false;
+        std::size_t estimated_header_bytes = 64;
+
         for (const auto& [name, value] : response.headers) {
+            if (!is_valid_token(name)) {
+                return std::unexpected<std::string>("Invalid HTTP header name");
+            }
+            if (!is_valid_field_or_reason(value)) {
+                return std::unexpected<std::string>("Invalid HTTP header value");
+            }
             const std::string normalized_name = lowercase(name);
             if (normalized_name == "content-length") continue;
             if (normalized_name == "connection") has_connection_header = true;
             if (normalized_name == "date") has_date_header = true;
-            ordered_headers[name] = value;
-        }
-        if (response.statusCode != 304 && response.statusCode != 204) {
-            ordered_headers["Content-Length"] =
-                std::to_string(response.contentLength.value_or(response.body.size()));
-        }
-        if (!has_connection_header) ordered_headers["Connection"] = "close";
-        if (!has_date_header) {
-            ordered_headers["Date"] = format_http_date(
-                std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+            if (normalized_name == "transfer-encoding") has_transfer_encoding = true;
+            estimated_header_bytes += name.size() + value.size() + 4;
+            ordered_headers[normalized_name] = {name, value};
         }
 
-        for (const auto& [name, value] : ordered_headers) {
-            const std::string header_line = name + ": " + value + universalCode;
-            serializedHTTPRequest.insert(serializedHTTPRequest.end(), header_line.begin(), header_line.end());
+        const bool body_forbidden =
+            (response.statusCode >= 100 && response.statusCode < 200) ||
+            response.statusCode == 204 ||
+            response.statusCode == 304;
+
+        if (!body_forbidden && !has_transfer_encoding) {
+            ordered_headers["content-length"] = {
+                "Content-Length",
+                std::to_string(response.contentLength.value_or(response.body.size()))
+            };
+            estimated_header_bytes += 32;
+        }
+        if (!has_connection_header) {
+            ordered_headers["connection"] = {"Connection", "close"};
+            estimated_header_bytes += 20;
+        }
+        if (!has_date_header) {
+            ordered_headers["date"] = {
+                "Date",
+                format_http_date(
+                    std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()))
+            };
+            estimated_header_bytes += 40;
+        }
+
+        const bool include_body = !body_forbidden && !response.suppressBody;
+        serializedHTTPRequest.reserve(
+            estimated_header_bytes + (include_body ? response.body.size() : 0));
+
+        const std::string status_line = version + " " + std::to_string(response.statusCode) +
+            " " + reason + universalCode;
+        serializedHTTPRequest.insert(
+            serializedHTTPRequest.end(), status_line.begin(), status_line.end());
+
+        for (const auto& [_, entry] : ordered_headers) {
+            const auto& [name, value] = entry;
+            serializedHTTPRequest.insert(serializedHTTPRequest.end(), name.begin(), name.end());
+            serializedHTTPRequest.push_back(':');
+            serializedHTTPRequest.push_back(' ');
+            serializedHTTPRequest.insert(serializedHTTPRequest.end(), value.begin(), value.end());
+            serializedHTTPRequest.insert(serializedHTTPRequest.end(), universalCode, universalCode + 2);
         }
         serializedHTTPRequest.insert(serializedHTTPRequest.end(), universalCode, universalCode + 2);
-        if (!response.suppressBody) {
-            serializedHTTPRequest.insert(serializedHTTPRequest.end(), response.body.begin(), response.body.end());
+        if (include_body) {
+            serializedHTTPRequest.insert(
+                serializedHTTPRequest.end(), response.body.begin(), response.body.end());
         }
         return {};
     }

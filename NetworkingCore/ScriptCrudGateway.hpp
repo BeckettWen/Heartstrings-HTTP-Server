@@ -414,8 +414,9 @@ private:
             return detail::json_error(500, "Internal Server Error", "CRUD script I/O error");
         }
 
-        // Wait for child to exit within remaining deadline
+        // Wait for child to exit within remaining deadline using short progressive backoff
         bool reaped = false;
+        useconds_t backoff_us = 100;
         while (true) {
             const pid_t w = ::waitpid(pid, &status, WNOHANG);
             if (w == pid) {
@@ -430,7 +431,10 @@ private:
                 kill_and_reap(status);
                 return detail::json_error(504, "Gateway Timeout", "CRUD script timed out");
             }
-            ::usleep(5000);
+            ::usleep(backoff_us);
+            if (backoff_us < 1000) {
+                backoff_us = std::min<useconds_t>(backoff_us * 2, 1000);
+            }
         }
 
         if (!reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {

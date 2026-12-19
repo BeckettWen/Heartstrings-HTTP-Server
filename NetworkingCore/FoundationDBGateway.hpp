@@ -140,7 +140,8 @@ inline std::optional<std::string> percent_decode(std::string_view input) {
     return out;
 }
 
-inline std::string query_param(std::string_view query, std::string_view key) {
+inline std::expected<std::string, std::string> query_param(
+    std::string_view query, std::string_view key) {
     std::size_t pos = 0;
     while (pos < query.size()) {
         const std::size_t amp = query.find('&', pos);
@@ -150,14 +151,18 @@ inline std::string query_param(std::string_view query, std::string_view key) {
         const std::size_t eq = pair.find('=');
         const std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
         if (k == key) {
-            if (eq == std::string_view::npos) return {};
+            if (eq == std::string_view::npos) return std::string{};
             auto decoded = percent_decode(pair.substr(eq + 1));
-            return decoded.value_or(std::string{});
+            if (!decoded) {
+                return std::unexpected<std::string>(
+                    "Malformed percent-encoding in query parameter '" + std::string(key) + "'");
+            }
+            return std::move(*decoded);
         }
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
     }
-    return {};
+    return std::string{};
 }
 
 inline httpresponse json_response(int status, std::string reason, std::string body) {
@@ -448,6 +453,7 @@ public:
     const std::string& route() const noexcept { return route_; }
 
     bool matches_path(std::string_view path) const noexcept {
+        if (route_ == "/") return !path.empty() && path.front() == '/';
         if (path == route_) return true;
         if (path.size() > route_.size() && path.starts_with(route_) &&
             path[route_.size()] == '/') {
@@ -634,8 +640,16 @@ private:
     }
 
     httpresponse handle_range_read(std::string_view query) const {
-        const std::string user_prefix = detail::query_param(query, "prefix");
-        const std::string limit_str = detail::query_param(query, "limit");
+        auto user_prefix_res = detail::query_param(query, "prefix");
+        if (!user_prefix_res) {
+            return detail::json_error(400, "Bad Request", user_prefix_res.error());
+        }
+        auto limit_res = detail::query_param(query, "limit");
+        if (!limit_res) {
+            return detail::json_error(400, "Bad Request", limit_res.error());
+        }
+        const std::string& user_prefix = *user_prefix_res;
+        const std::string& limit_str = *limit_res;
         int limit = 100;
         if (!limit_str.empty()) {
             try {

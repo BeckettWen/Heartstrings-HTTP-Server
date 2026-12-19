@@ -25,41 +25,35 @@ private:
         std::uint64_t next_id = 1;
         std::map<std::uint64_t, allocation_record> connections;
 
-        std::size_t allowance_for_locked(std::uint64_t id) const noexcept {
-            const auto found = connections.find(id);
+        std::size_t allowance_for_locked(
+            std::map<std::uint64_t, allocation_record>::const_iterator found) const noexcept {
             if (found == connections.end() || connections.empty()) return 0;
 
             const std::size_t count = connections.size();
             const std::size_t baseline_pool = limit / 5 * 4 + (limit % 5) * 4 / 5;
             const std::size_t age_pool = limit - baseline_pool;
             const std::size_t baseline_each = baseline_pool / count;
-            std::size_t baseline_remainder = baseline_pool % count;
+            const std::size_t baseline_remainder = baseline_pool % count;
 
-            std::size_t rank = 0;
-            auto record = connections.begin();
-            while (record != connections.end() && record->first != id) {
-                ++record;
-                ++rank;
-            }
-            if (record == connections.end()) return 0;
+            const std::size_t rank = static_cast<std::size_t>(
+                std::distance(connections.begin(), found));
 
-            // sum(1..count), evaluated in floating point to avoid integer overflow;
-            // the configured server connection limit bounds practical precision needs.
-            const long double total_weight =
-                static_cast<long double>(count) * (static_cast<long double>(count) + 1.0L) / 2.0L;
-            std::size_t assigned_age_bytes = 0;
-            std::size_t age_share = 0;
-            for (std::size_t age_rank = 0; age_rank < count; ++age_rank) {
-                const std::size_t weight = count - age_rank;
-                const std::size_t share = static_cast<std::size_t>(
-                    static_cast<long double>(age_pool) * static_cast<long double>(weight) / total_weight);
-                assigned_age_bytes += share;
-                if (age_rank == rank) age_share = share;
-            }
+            // Exact 128-bit integer arithmetic avoids both floating-point rounding
+            // underflow (e.g. 64-bit long double on arm64) and O(N) per-rank loops.
+            using u128 = unsigned __int128;
+            const u128 total_weight =
+                (static_cast<u128>(count) * (static_cast<u128>(count) + 1u)) / 2u;
+            const u128 weight = static_cast<u128>(count - rank);
+            const std::size_t age_share = static_cast<std::size_t>(
+                (static_cast<u128>(age_pool) * weight) / total_weight);
 
-            const std::size_t age_remainder = age_pool - assigned_age_bytes;
-            const std::size_t baseline_share = baseline_each + (rank < baseline_remainder ? 1 : 0);
-            return baseline_share + age_share + (rank < age_remainder ? 1 : 0);
+            const std::size_t baseline_share =
+                baseline_each + (rank < baseline_remainder ? 1u : 0u);
+            return baseline_share + age_share;
+        }
+
+        std::size_t allowance_for_locked(std::uint64_t id) const noexcept {
+            return allowance_for_locked(connections.find(id));
         }
     };
 
@@ -113,7 +107,7 @@ public:
             const auto found = state_->connections.find(id_);
             if (found == state_->connections.end()) return false;
             if (bytes > state_->limit - state_->total_used) return false;
-            const std::size_t allowance = state_->allowance_for_locked(id_);
+            const std::size_t allowance = state_->allowance_for_locked(found);
             if (found->second.used > allowance || bytes > allowance - found->second.used) return false;
             found->second.used += bytes;
             state_->total_used += bytes;

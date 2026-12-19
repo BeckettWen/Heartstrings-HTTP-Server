@@ -256,6 +256,11 @@ private:
                 SSL_CTX_free(context);
                 return std::unexpected<std::string>("Could not load client CA file");
             }
+            STACK_OF(X509_NAME)* ca_list = SSL_load_client_CA_file(
+                configuration.client_ca_file.c_str());
+            if (ca_list != nullptr) {
+                SSL_CTX_set_client_CA_list(context, ca_list);
+            }
             SSL_CTX_set_verify(
                 context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
         }
@@ -437,17 +442,52 @@ private:
         };
     }
 
+    static bool is_valid_redirect_host(std::string_view host) noexcept {
+        if (host.empty() || host.size() > 255) return false;
+        if (host.front() == '[') {
+            if (host.back() != ']' || host.size() < 3) return false;
+            for (std::size_t i = 1; i + 1 < host.size(); ++i) {
+                const char ch = host[i];
+                const bool valid =
+                    (ch >= '0' && ch <= '9') ||
+                    (ch >= 'a' && ch <= 'f') ||
+                    (ch >= 'A' && ch <= 'F') ||
+                    ch == ':' || ch == '.';
+                if (!valid) return false;
+            }
+            return true;
+        }
+        for (const char ch : host) {
+            const auto byte = static_cast<unsigned char>(ch);
+            const bool valid =
+                (byte >= '0' && byte <= '9') ||
+                (byte >= 'A' && byte <= 'Z') ||
+                (byte >= 'a' && byte <= 'z') ||
+                ch == '-' || ch == '.';
+            if (!valid) return false;
+        }
+        return true;
+    }
+
     std::string effective_client_ip(
         const std::string& peer_ip, const HTTPRequest& request) const {
         if (trusted_proxies_.contains(peer_ip)) {
             if (const auto xff = request.headers.find("x-forwarded-for");
                 xff != request.headers.end()) {
-                const std::size_t comma = xff->second.find(',');
-                const std::string_view first = (comma == std::string::npos)
-                    ? std::string_view(xff->second)
-                    : std::string_view(xff->second).substr(0, comma);
-                const std::string candidate = normalize_ip_address(first);
-                if (!candidate.empty()) return candidate;
+                // Walk right-to-left: skip trusted proxies and return the first untrusted hop.
+                std::string_view remaining(xff->second);
+                while (!remaining.empty()) {
+                    const std::size_t comma = remaining.rfind(',');
+                    const std::string_view token = (comma == std::string_view::npos)
+                        ? remaining
+                        : remaining.substr(comma + 1);
+                    const std::string candidate = normalize_ip_address(token);
+                    if (!candidate.empty() && !trusted_proxies_.contains(candidate)) {
+                        return candidate;
+                    }
+                    if (comma == std::string_view::npos) break;
+                    remaining = remaining.substr(0, comma);
+                }
             }
         }
         return peer_ip;
@@ -604,12 +644,28 @@ private:
             std::string host = "localhost";
             if (const auto it = request.headers.find("host"); it != request.headers.end()) {
                 host = strip_host_port(it->second);
+                if (!is_valid_redirect_host(host)) {
+                    httpresponse bad_host{
+                        .statusCode = 400,
+                        .statusReason = "Bad Request",
+                        .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
+                        .body = "Invalid Host header",
+                        .suppressBody = request.method == "HEAD"
+                    };
+                    return send_simple_response(
+                        descriptor, session, use_tls, rate_limit_ip, request,
+                        std::move(bad_host), true, started_at);
+                }
             }
+            const std::string_view target_path =
+                (!request.target.empty() && request.target.front() == '/')
+                ? std::string_view(request.target)
+                : std::string_view("/");
             std::string location = "https://" + host;
             if (redirect_https_port_ != 443) {
                 location += ":" + std::to_string(redirect_https_port_);
             }
-            location += request.target;
+            location.append(target_path.data(), target_path.size());
             httpresponse response{
                 .statusCode = 308,
                 .statusReason = "Permanent Redirect",
@@ -625,7 +681,8 @@ private:
                 std::move(response), close_after_response, started_at);
         }
 
-        if (!ip_rate_limiter_.reserve(rate_limit_ip)) {
+        const auto rate_reservation = ip_rate_limiter_.reserve_with_epoch(rate_limit_ip);
+        if (!rate_reservation) {
             total_rate_limited_.fetch_add(1, std::memory_order_relaxed);
             httpresponse response{
                 .statusCode = 429,
@@ -634,7 +691,8 @@ private:
                     {"Content-Type", "text/plain; charset=utf-8"},
                     {"Retry-After", std::to_string(ip_rate_limiter_.window_duration_value().count())}
                 },
-                .body = "Too Many Requests"
+                .body = "Too Many Requests",
+                .suppressBody = request.method == "HEAD"
             };
             return send_simple_response(
                 descriptor, session, use_tls, rate_limit_ip, request,
@@ -645,12 +703,13 @@ private:
         if (request.method == "POST" && application_handler_.is_post_quantum_request(request) &&
             (budget_limit < 10 * 1024 * 1024 ||
              request.body.size() > budget_limit - 10 * 1024 * 1024)) {
-            ip_rate_limiter_.release_reservation(rate_limit_ip);
+            ip_rate_limiter_.release_reservation(rate_limit_ip, rate_reservation->epoch);
             httpresponse response{
                 .statusCode = 503,
                 .statusReason = "Service Unavailable",
                 .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                .body = "Memory budget exhausted"
+                .body = "Memory budget exhausted",
+                .suppressBody = request.method == "HEAD"
             };
             return send_simple_response(
                 descriptor, session, use_tls, rate_limit_ip, request,
@@ -659,7 +718,7 @@ private:
         ApplicationResponse application_response = application_handler_.handle(request);
         httpresponse response = std::move(application_response.response);
         if (!IPRateLimiter::is_success_status(response.statusCode)) {
-            ip_rate_limiter_.release_reservation(rate_limit_ip);
+            ip_rate_limiter_.release_reservation(rate_limit_ip, rate_reservation->epoch);
         }
         response.httpVersion = request.version;
         response.headers.insert_or_assign(
@@ -877,6 +936,9 @@ private:
                         request_bytes.erase(
                             request_bytes.begin(),
                             request_bytes.begin() + static_cast<std::ptrdiff_t>(consumed));
+                        if (request_bytes.empty() && request_bytes.capacity() > 65536) {
+                            std::vector<std::uint8_t>().swap(request_bytes);
+                        }
                         memory_lease.release(consumed);
                         scanned_for_header_end = 0;
                         header_end.reset();

@@ -279,8 +279,7 @@ private:
         }
 
         std::error_code ec;
-        const auto canonical_root = std::filesystem::weakly_canonical(best_match->root_directory, ec);
-        if (ec) return std::nullopt;
+        const auto& canonical_root = best_match->root_directory;
 
         const auto canonical_candidate =
             std::filesystem::weakly_canonical(canonical_root / best_relative, ec);
@@ -376,21 +375,33 @@ public:
             return std::unexpected<std::string>("Directory path must not be empty");
         }
         const std::string normalized_prefix = normalize_route(route_prefix);
+        std::string normalized_host;
+        if (!host.empty()) {
+            normalized_host = normalize_host(host);
+            if (normalized_host.empty()) {
+                return std::unexpected<std::string>("Host must not be whitespace-only");
+            }
+        }
+        std::error_code ec;
+        std::filesystem::path canonical_dir = std::filesystem::weakly_canonical(directory, ec);
+        if (ec) {
+            canonical_dir = std::move(directory);
+        }
 
         std::unique_lock lock(mutex_);
         auto& target_list = [&]() -> std::vector<DirectoryEntry>& {
-            if (host.empty()) return dir_routes_;
-            return host_dir_routes_[normalize_host(host)];
+            if (normalized_host.empty()) return dir_routes_;
+            return host_dir_routes_[normalized_host];
         }();
         for (auto& existing : target_list) {
             if (existing.prefix == normalized_prefix) {
-                existing.root_directory = std::move(directory);
+                existing.root_directory = std::move(canonical_dir);
                 return {};
             }
         }
         target_list.push_back(DirectoryEntry{
             .prefix = normalized_prefix,
-            .root_directory = std::move(directory)
+            .root_directory = std::move(canonical_dir)
         });
         return {};
     }
@@ -910,7 +921,16 @@ public:
                 not_modified = etag_matches(inm->second, etag);
             } else if (const auto ims = request.headers.find("if-modified-since");
                        ims != request.headers.end()) {
-                not_modified = (string_utils::trim_ows(ims->second) == last_modified);
+                const std::string trimmed_ims = string_utils::trim_ows(ims->second);
+                std::tm parsed_tm{};
+                const char* end_ptr = ::strptime(
+                    trimmed_ims.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &parsed_tm);
+                if (end_ptr != nullptr && *end_ptr == '\0') {
+                    const std::time_t ims_time = ::timegm(&parsed_tm);
+                    not_modified = (meta_stat.st_mtime <= ims_time);
+                } else {
+                    not_modified = (trimmed_ims == last_modified);
+                }
             }
             if (not_modified) {
                 if (descriptor >= 0) ::close(descriptor);

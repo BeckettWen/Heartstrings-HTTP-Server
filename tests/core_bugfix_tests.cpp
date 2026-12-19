@@ -16,6 +16,13 @@
 #include <unistd.h>
 #include <vector>
 
+#include "../Http_Handling/HttpParser.hpp"
+#include "../Http_Handling/HttpSerializer.h"
+#include "../NetworkingCore/ConfigParser.hpp"
+#include "../NetworkingCore/ConnectionMemoryBudget.hpp"
+#include "../Subsystems/AccessLogger.hpp"
+#include "../Subsystems/IPRateLimiter.hpp"
+#include "../Subsystems/StateMachine.hpp"
 #include "../Subsystems/ThreadPool.hpp"
 #if defined(__APPLE__)
 #include "../NetworkingCore/non_blocking_native.h"
@@ -201,3 +208,187 @@ TEST(HttpRequestStorageBugfix, StoresRetrievesAndRejectsDuplicateStore) {
     EXPECT_EQ(*restored, payload);
 }
 #endif
+
+TEST(Batch1SecurityFixes, HttpSerializerRejectsCrlfAndEnforcesFraming) {
+    httpSerializer serializer;
+
+    // CRLF injection in header value must be rejected.
+    httpresponse bad_value{
+        .statusCode = 200,
+        .statusReason = "OK",
+        .headers = {{"X-Test", "ok\r\nSet-Cookie: evil=1"}},
+        .body = "hi"
+    };
+    EXPECT_FALSE(serializer.Serialize(bad_value).has_value());
+
+    // CRLF injection in status reason must be rejected.
+    httpresponse bad_reason{
+        .statusCode = 200,
+        .statusReason = "OK\r\nX-Injected: 1",
+        .body = "hi"
+    };
+    EXPECT_FALSE(serializer.Serialize(bad_reason).has_value());
+
+    // 100 Continue / 204 No Content must omit Content-Length and body.
+    httpresponse no_content{
+        .statusCode = 204,
+        .statusReason = "No Content",
+        .body = "should-not-appear"
+    };
+    ASSERT_TRUE(serializer.Serialize(no_content).has_value());
+    const std::string wire204(
+        serializer.SerializedBytes().begin(), serializer.SerializedBytes().end());
+    EXPECT_EQ(wire204.find("Content-Length"), std::string::npos);
+    EXPECT_EQ(wire204.find("should-not-appear"), std::string::npos);
+
+    // Case-insensitive header deduplication.
+    httpresponse dup_case{
+        .statusCode = 200,
+        .statusReason = "OK",
+        .headers = {{"Content-Type", "text/plain"}, {"content-type", "application/json"}},
+        .body = "{}"
+    };
+    ASSERT_TRUE(serializer.Serialize(dup_case).has_value());
+    const std::string wire_dup(
+        serializer.SerializedBytes().begin(), serializer.SerializedBytes().end());
+    std::size_t ct_occurrences = 0;
+    for (std::size_t pos = 0; ; ) {
+        std::string lower = wire_dup;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        pos = lower.find("content-type:", pos);
+        if (pos == std::string::npos) break;
+        ++ct_occurrences;
+        pos += 13;
+    }
+    EXPECT_EQ(ct_occurrences, 1U);
+}
+
+TEST(Batch1SecurityFixes, HttpParserCopyMoveSafeAndCookieAndLeadingCrlf) {
+    // Copy-construct owning parser, destroy source, then parse copy.
+    const std::string raw =
+        "\r\nGET /test HTTP/1.1\r\nHost: example.com\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n";
+    std::optional<HTTPParser> copied;
+    {
+        Data owned(raw.begin(), raw.end());
+        HTTPParser source(std::move(owned));
+        copied.emplace(source);
+    }
+    auto parsed = copied->parse();
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->target, "/test");
+    EXPECT_EQ(parsed->headers.at("cookie"), "a=1; b=2");
+
+    // More than 1 leading CRLF must be rejected.
+    const std::string too_many_crlf = "\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    HTTPParser parser2(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(too_many_crlf.data()), too_many_crlf.size()));
+    auto parsed2 = parser2.parse();
+    EXPECT_FALSE(parsed2.has_value());
+}
+
+TEST(Batch1SecurityFixes, IPRateLimiterEpochPreventsCrossWindowUnderflow) {
+    IPRateLimiter limiter;
+    ASSERT_TRUE(limiter.set_window_duration(std::chrono::seconds(1)).has_value());
+    ASSERT_TRUE(limiter.set_rate_limit(1).has_value());
+
+    auto r1 = limiter.reserve_with_epoch("203.0.113.10");
+    ASSERT_TRUE(r1.has_value());
+
+    // Wait for window to roll over into a new epoch.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+
+    auto r2 = limiter.reserve_with_epoch("203.0.113.10");
+    ASSERT_TRUE(r2.has_value());
+    EXPECT_NE(r1->epoch, r2->epoch);
+
+    // Releasing the stale r1 reservation must NOT free r2's slot in the new window.
+    limiter.release_reservation("203.0.113.10", r1->epoch);
+    EXPECT_FALSE(limiter.reserve("203.0.113.10"));
+}
+
+TEST(Batch4Fixes, ConnectionMemoryBudgetNeverExceedsLimit) {
+    constexpr std::size_t limit = 1024 * 1024 + 7;
+    ConnectionMemoryBudget budget(limit);
+    std::vector<ConnectionMemoryBudget::Lease> leases;
+    for (int i = 0; i < 17; ++i) {
+        leases.push_back(budget.register_connection());
+    }
+    std::size_t sum_allowances = 0;
+    for (const auto& lease : leases) {
+        sum_allowances += lease.allowance();
+    }
+    EXPECT_LE(sum_allowances, limit);
+    EXPECT_GT(leases.front().allowance(), leases.back().allowance());
+}
+
+TEST(Batch4Fixes, StateMachineSupportsMultipleEventsPerState) {
+    enum class S { Idle, Active, Closed };
+    enum class E { Start, Close };
+    Aegis_stateMachine::StateMachine<S, E> sm(S::Idle);
+    sm.Register_Rules_With_Events(S::Idle, [] {}, E::Start, S::Active);
+    sm.Register_Rules_With_Events(S::Idle, [] {}, E::Close, S::Closed);
+
+    ASSERT_TRUE(sm.Transition(S::Idle, E::Close).has_value());
+    EXPECT_EQ(sm.Current_State(), S::Closed);
+}
+
+TEST(Batch4Fixes, ConfigParserRejectsAliasesInvalidDomainAndQueryRoutes) {
+    const std::string dup_alias = R"(
+config bad {
+    port = 8080
+    pqc = on
+    post_quantum = off
+    rules(/ => ./index.html)
+}
+)";
+    EXPECT_FALSE(Heartstrings::ConfigParser::parse(dup_alias).has_value());
+
+    const std::string bad_domain = R"(
+config bad {
+    port = 8080
+    domain = "example.com:8080"
+    rules(/ => ./index.html)
+}
+)";
+    EXPECT_FALSE(Heartstrings::ConfigParser::parse(bad_domain).has_value());
+
+    const std::string bad_health = R"(
+config bad {
+    port = 8080
+    health_route = "/health?x=1"
+    rules(/ => ./index.html)
+}
+)";
+    EXPECT_FALSE(Heartstrings::ConfigParser::parse(bad_health).has_value());
+}
+
+TEST(Batch4Fixes, AccessLoggerEscapesTextAndPreservesStateOnFailedConfigure) {
+    Heartstrings::AccessLogger logger;
+    ASSERT_TRUE(logger.configure(
+        Heartstrings::AccessLogMode::InMemory,
+        Heartstrings::AccessLogFormat::Text,
+        1024).has_value());
+
+    // Invalid configure must not wipe out the active in-memory logger.
+    EXPECT_FALSE(logger.configure(
+        Heartstrings::AccessLogMode::InMemory,
+        Heartstrings::AccessLogFormat::Text,
+        4).has_value());
+    EXPECT_EQ(logger.mode(), Heartstrings::AccessLogMode::InMemory);
+
+    logger.record(Heartstrings::AccessLogEntry{
+        .client_ip = "127.0.0.1",
+        .method = "GET",
+        .target = "/a\"b\nc",
+        .http_version = "HTTP/1.1",
+        .status_code = 200,
+        .bytes_sent = 10,
+        .latency_ms = 0.5,
+        .user_agent = "ua\r\nforged"
+    });
+    const auto snap = logger.snapshot_in_memory();
+    ASSERT_EQ(snap.size(), 1U);
+    EXPECT_EQ(snap[0].find('\n'), std::string::npos);
+    EXPECT_EQ(snap[0].find('\r'), std::string::npos);
+    EXPECT_NE(snap[0].find("\\n"), std::string::npos);
+}

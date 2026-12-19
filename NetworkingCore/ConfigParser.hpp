@@ -283,6 +283,9 @@ private:
                         return std::unexpected<std::string>(
                             error_here(std::string("Unsupported escape sequence '\\") + escaped + "'"));
                 }
+            } else if (ch == '\0') {
+                return std::unexpected<std::string>(
+                    error_at(start_line, start_col, "Embedded NUL byte is not allowed in string literal"));
             } else if (ch == '\n' || ch == '\r') {
                 return std::unexpected<std::string>(
                     error_at(start_line, start_col, "Unterminated string literal"));
@@ -595,7 +598,11 @@ private:
                 continue;
             }
 
-            if (!seen_directives.insert(*directive).second) {
+            std::string canonical_directive = *directive;
+            if (canonical_directive == "pqc") canonical_directive = "post_quantum";
+            else if (canonical_directive == "bind") canonical_directive = "bind_address";
+
+            if (!seen_directives.insert(canonical_directive).second) {
                 return std::unexpected<std::string>(
                     error_at(dir_line, dir_col, "Duplicate directive '" + *directive + "' in config '" + config.name + "'"));
             }
@@ -626,6 +633,33 @@ private:
                 if (normalized.empty()) {
                     return std::unexpected<std::string>(
                         error_at(val_line, val_col, "Domain cannot be empty"));
+                }
+                bool invalid_domain = false;
+                if (normalized.front() == '[') {
+                    if (normalized.back() != ']' || normalized.size() < 3) {
+                        invalid_domain = true;
+                    } else {
+                        for (std::size_t i = 1; i + 1 < normalized.size(); ++i) {
+                            const char c = normalized[i];
+                            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == ':' || c == '.')) {
+                                invalid_domain = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (const char c : normalized) {
+                        const auto byte = static_cast<unsigned char>(c);
+                        if (byte <= 0x20 || byte >= 0x7f ||
+                            c == '/' || c == ':' || c == '?' || c == '#' || c == '@') {
+                            invalid_domain = true;
+                            break;
+                        }
+                    }
+                }
+                if (invalid_domain) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "Invalid domain '" + *value + "'"));
                 }
                 config.domain = std::move(normalized);
             } else if (*directive == "protocol") {
@@ -664,11 +698,16 @@ private:
             } else if (*directive == "pq_module") {
                 config.pq_module = std::filesystem::path(std::move(*value));
             } else if (*directive == "pq_route") {
-                if (value->empty() || value->front() != '/') {
+                if (value->empty() || value->front() != '/' ||
+                    value->find('?') != std::string::npos || value->find('#') != std::string::npos) {
                     return std::unexpected<std::string>(
-                        error_at(val_line, val_col, "pq_route must start with '/'"));
+                        error_at(val_line, val_col, "pq_route must be an absolute path starting with '/' without '?' or '#'"));
                 }
-                config.pq_route = std::move(*value);
+                std::string route = std::move(*value);
+                while (route.size() > 1 && route.back() == '/') {
+                    route.pop_back();
+                }
+                config.pq_route = std::move(route);
             } else if (*directive == "max_connections") {
                 auto parsed = parse_positive_size(*value);
                 if (!parsed) {
@@ -792,17 +831,27 @@ private:
             } else if (*directive == "cache_control") {
                 config.cache_control = std::move(*value);
             } else if (*directive == "health_route") {
-                if (value->empty() || value->front() != '/') {
+                if (value->empty() || value->front() != '/' ||
+                    value->find('?') != std::string::npos || value->find('#') != std::string::npos) {
                     return std::unexpected<std::string>(
-                        error_at(val_line, val_col, "health_route must start with '/'"));
+                        error_at(val_line, val_col, "health_route must be an absolute path starting with '/' without '?' or '#'"));
                 }
-                config.health_route = std::move(*value);
+                std::string route = std::move(*value);
+                while (route.size() > 1 && route.back() == '/') {
+                    route.pop_back();
+                }
+                config.health_route = std::move(route);
             } else if (*directive == "metrics_route") {
-                if (value->empty() || value->front() != '/') {
+                if (value->empty() || value->front() != '/' ||
+                    value->find('?') != std::string::npos || value->find('#') != std::string::npos) {
                     return std::unexpected<std::string>(
-                        error_at(val_line, val_col, "metrics_route must start with '/'"));
+                        error_at(val_line, val_col, "metrics_route must be an absolute path starting with '/' without '?' or '#'"));
                 }
-                config.metrics_route = std::move(*value);
+                std::string route = std::move(*value);
+                while (route.size() > 1 && route.back() == '/') {
+                    route.pop_back();
+                }
+                config.metrics_route = std::move(route);
             } else if (*directive == "redirect_https_port") {
                 auto parsed = parse_positive_size(*value);
                 if (!parsed || *parsed > 65535) {

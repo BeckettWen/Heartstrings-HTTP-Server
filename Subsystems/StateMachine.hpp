@@ -31,48 +31,75 @@ namespace Aegis_stateMachine{
         State current_state;
 
         using transition_rule = std::tuple<Events, State, event_type_General, State>;
-        std::unordered_map<State, transition_rule> registry;
+        std::vector<transition_rule> registry;
 
     public:
 
         explicit StateMachine(const State& state): current_state(state){};
         ~StateMachine(){};
 
-        std::expected<void, std::string> Store_State(State& current_state_input) {
+        const State& Current_State() const noexcept {
+            return current_state;
+        }
+
+        std::expected<void, std::string> Store_State(const State& current_state_input) {
             current_state = current_state_input;
             return {};
         }
 
-        void Register_Rules_With_Events(State& state, event_type_General action, Events event, State& next_state) {
-            // check if the state exists, if not, must be a new state
-            typename std::vector<State>::iterator it = std::find(state_set.begin(), state_set.end(), state);
-            if (it == state_set.end()){ state_set.emplace_back(state); }
+        void Register_Rules_With_Events(const State& state, event_type_General action, Events event, const State& next_state) {
+            auto it = std::find(state_set.begin(), state_set.end(), state);
+            if (it == state_set.end()) {
+                state_set.emplace_back(state);
+            }
 
-            // register the rules, which is still the prototype design
-            std::shared_ptr<transition_rule> rule = std::make_shared<transition_rule>(event, state, action, next_state);
-            registry.insert({state, (*rule)});
+            // Keyed by (State, Events): update existing rule for the same pair or append new rule.
+            for (auto& existing : registry) {
+                if (std::get<1>(existing) == state && std::get<0>(existing) == event) {
+                    existing = transition_rule(std::move(event), state, std::move(action), next_state);
+                    return;
+                }
+            }
+            registry.emplace_back(std::move(event), state, std::move(action), next_state);
         }
 
-        std::expected<void, std::string> Transition(State& state) {
-            // add the check to ensure the safety
-            if(state != current_state){
-                return std::unexpected<std::string>("State Rule Not Found");
-            }
-            
-            // here first find the tuple that stores the transition rule
-            typename std::unordered_map<State, transition_rule>::iterator find_result = registry.find(state);
-            if (find_result == registry.end()) {
+        std::expected<void, std::string> Transition(const State& state, const Events& event) {
+            if (state != current_state) {
                 return std::unexpected<std::string>("State Rule Not Found");
             }
 
-            // execute the action or event?
-            // get it, execute the action
-            event_type_General ongoing_action = std::get<2>(find_result->second);
-            if (ongoing_action){ongoing_action();}
+            for (const auto& rule : registry) {
+                if (std::get<1>(rule) == state && std::get<0>(rule) == event) {
+                    event_type_General ongoing_action = std::get<2>(rule);
+                    State next_state = std::get<3>(rule);
+                    if (ongoing_action) {
+                        ongoing_action();
+                    }
+                    current_state = std::move(next_state);
+                    return {};
+                }
+            }
+            return std::unexpected<std::string>("State Rule Not Found");
+        }
 
-            current_state = std::get<3>(find_result->second);
+        // Backwards-compatible overload: transitions on the first registered rule for `state`.
+        std::expected<void, std::string> Transition(const State& state) {
+            if (state != current_state) {
+                return std::unexpected<std::string>("State Rule Not Found");
+            }
 
-            return {};
+            for (const auto& rule : registry) {
+                if (std::get<1>(rule) == state) {
+                    event_type_General ongoing_action = std::get<2>(rule);
+                    State next_state = std::get<3>(rule);
+                    if (ongoing_action) {
+                        ongoing_action();
+                    }
+                    current_state = std::move(next_state);
+                    return {};
+                }
+            }
+            return std::unexpected<std::string>("State Rule Not Found");
         }
     };
 }
