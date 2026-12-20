@@ -18,6 +18,7 @@
 
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
+#include "../NetworkingCore/ApplicationHandler.hpp"
 #include "../NetworkingCore/ConfigParser.hpp"
 #include "../NetworkingCore/ConnectionMemoryBudget.hpp"
 #include "../Subsystems/AccessLogger.hpp"
@@ -391,4 +392,123 @@ TEST(Batch4Fixes, AccessLoggerEscapesTextAndPreservesStateOnFailedConfigure) {
     EXPECT_EQ(snap[0].find('\n'), std::string::npos);
     EXPECT_EQ(snap[0].find('\r'), std::string::npos);
     EXPECT_NE(snap[0].find("\\n"), std::string::npos);
+}
+
+TEST(ThreadPoolShutdownBugfix, ConcurrentShutdownWaitsForRunningTask) {
+    Aegis_ThreadPool::thread_pool pool(2);
+    std::atomic<bool> task_started{false};
+    std::atomic<bool> task_completed{false};
+
+    auto handle = pool.Insert_Into_thread_pool([&] {
+        task_started.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        task_completed.store(true, std::memory_order_release);
+    });
+    ASSERT_TRUE(handle.has_value());
+
+    while (!task_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    std::atomic<bool> caller1_saw_complete{false};
+    std::atomic<bool> caller2_saw_complete{false};
+    std::expected<void, Aegis_ThreadPool::thread_StatusCode> res1;
+    std::expected<void, Aegis_ThreadPool::thread_StatusCode> res2;
+
+    std::thread t1([&] {
+        res1 = pool.shut_down();
+        caller1_saw_complete.store(task_completed.load(std::memory_order_acquire), std::memory_order_release);
+    });
+    std::thread t2([&] {
+        res2 = pool.shut_down();
+        caller2_saw_complete.store(task_completed.load(std::memory_order_acquire), std::memory_order_release);
+    });
+    t1.join();
+    t2.join();
+
+    EXPECT_TRUE(res1.has_value());
+    EXPECT_TRUE(res2.has_value());
+    EXPECT_TRUE(caller1_saw_complete.load(std::memory_order_acquire));
+    EXPECT_TRUE(caller2_saw_complete.load(std::memory_order_acquire));
+}
+
+TEST(ApplicationHandlerBugfix, DoubleSlashStaticUrlAndPathOracleRejection) {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("heartstrings_dblslash_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(root, ec));
+    {
+        std::ofstream out(root / "index.html", std::ios::binary);
+        out << "ok";
+    }
+    const std::filesystem::path canonical_root = std::filesystem::canonical(root, ec);
+    ASSERT_FALSE(ec);
+
+    ApplicationHandler handler;
+    ASSERT_TRUE(handler.Directory_Link("/", canonical_root).has_value());
+
+    HTTPRequest double_slash_ok{
+        .method = "GET",
+        .target = "//index.html",
+        .version = "HTTP/1.1"
+    };
+    const auto ok_resp = handler.handle(double_slash_ok);
+    EXPECT_EQ(ok_resp.response.statusCode, 200);
+
+    HTTPRequest path_oracle{
+        .method = "GET",
+        .target = "//" + canonical_root.string() + "/index.html",
+        .version = "HTTP/1.1"
+    };
+    const auto oracle_resp = handler.handle(path_oracle);
+    EXPECT_EQ(oracle_resp.response.statusCode, 404);
+
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST(ConfigParserBugfix, RejectsNullByteInUnquotedValueAndCrlfInCacheControl) {
+    std::string null_in_unquoted = "config bad {\n    port = 80";
+    null_in_unquoted.push_back('\0');
+    null_in_unquoted += "80\n    rules(/ => ./index.html)\n}\n";
+    EXPECT_FALSE(Heartstrings::ConfigParser::parse(null_in_unquoted).has_value());
+
+    const std::string bad_cache_control = R"(
+config bad {
+    port = 8080
+    cache_control = "public\r\nX-Injected: 1"
+    rules(/ => ./index.html)
+}
+)";
+    EXPECT_FALSE(Heartstrings::ConfigParser::parse(bad_cache_control).has_value());
+}
+
+TEST(GatewayValidationBugfix, ScriptCrudMethodAndFoundationDbTimeoutValidation) {
+    const std::filesystem::path script_path =
+        std::filesystem::temp_directory_path() /
+        ("heartstrings_crud_method_" + std::to_string(::getpid()) + ".sh");
+    {
+        std::ofstream out(script_path, std::ios::binary);
+        out << "#!/bin/sh\necho ok\n";
+    }
+
+    auto valid_lower = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "get", .route = "/api/items", .script_path = script_path}}
+    });
+    EXPECT_TRUE(valid_lower.has_value()) << (valid_lower ? "" : valid_lower.error());
+
+    auto bad_method = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET\r\nEvil", .route = "/api/items", .script_path = script_path}}
+    });
+    EXPECT_FALSE(bad_method.has_value());
+
+    std::error_code ec;
+    std::filesystem::remove(script_path, ec);
+
+    auto bad_fdb_timeout = Heartstrings::FoundationDBGateway::create(Heartstrings::FoundationDBConfig{
+        .route = "/api/db",
+        .timeout_ms = 0
+    });
+    EXPECT_FALSE(bad_fdb_timeout.has_value());
 }

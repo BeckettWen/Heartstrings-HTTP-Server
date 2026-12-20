@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -266,6 +268,9 @@ public:
         int api_version) {
         std::lock_guard lock(mutex_);
         if (initialized_) return {};
+        if (!network_setup_error_.empty()) {
+            return std::unexpected<std::string>(network_setup_error_);
+        }
 
         if (!library_) {
             std::vector<std::filesystem::path> candidates;
@@ -335,6 +340,7 @@ public:
                 load_sym(future_destroy, "fdb_future_destroy");
 
             if (!symbols_ok) {
+                clear_symbols();
                 dlclose(library_);
                 library_ = nullptr;
                 return std::unexpected<std::string>(
@@ -345,7 +351,8 @@ public:
 
         if (!api_version_selected_) {
             if (const fdb_error_t err = select_api_version_impl(api_version, api_version); err != 0) {
-                const std::string msg = error_string(err);
+                const std::string msg = format_error(get_error, err);
+                clear_symbols();
                 dlclose(library_);
                 library_ = nullptr;
                 return std::unexpected<std::string>(
@@ -356,23 +363,31 @@ public:
         }
 
         if (const fdb_error_t err = setup_network(); err != 0) {
-            return std::unexpected<std::string>(
-                std::string("fdb_setup_network failed: ") + error_string(err));
+            network_setup_error_ =
+                std::string("fdb_setup_network failed: ") + format_error(get_error, err);
+            return std::unexpected<std::string>(network_setup_error_);
         }
 
-        network_thread_ = std::thread([this]() {
-            (void)run_network();
-        });
+        try {
+            network_thread_ = std::thread([this]() {
+                (void)run_network();
+            });
+        } catch (const std::exception& e) {
+            network_setup_error_ =
+                std::string("Failed to start FoundationDB network thread: ") + e.what();
+            return std::unexpected<std::string>(network_setup_error_);
+        }
         initialized_ = true;
         return {};
     }
 
     std::string error_string(fdb_error_t code) const {
-        if (get_error) {
-            const char* msg = get_error(code);
-            if (msg) return std::string(msg);
+        FnGetError fn = nullptr;
+        {
+            std::lock_guard lock(mutex_);
+            fn = get_error;
         }
-        return "FoundationDB error " + std::to_string(code);
+        return format_error(fn, code);
     }
 
     ~FoundationDBRuntime() {
@@ -381,6 +396,7 @@ public:
             if (network_thread_.joinable()) network_thread_.join();
         }
         if (library_) {
+            clear_symbols();
             dlclose(library_);
             library_ = nullptr;
         }
@@ -391,9 +407,42 @@ private:
     FoundationDBRuntime(const FoundationDBRuntime&) = delete;
     FoundationDBRuntime& operator=(const FoundationDBRuntime&) = delete;
 
-    std::mutex mutex_;
+    static std::string format_error(FnGetError fn, fdb_error_t code) {
+        if (fn) {
+            const char* msg = fn(code);
+            if (msg) return std::string(msg);
+        }
+        return "FoundationDB error " + std::to_string(code);
+    }
+
+    void clear_symbols() noexcept {
+        select_api_version_impl = nullptr;
+        get_error = nullptr;
+        setup_network = nullptr;
+        run_network = nullptr;
+        stop_network = nullptr;
+        create_database = nullptr;
+        database_destroy = nullptr;
+        database_create_transaction = nullptr;
+        transaction_destroy = nullptr;
+        transaction_set_option = nullptr;
+        transaction_get = nullptr;
+        transaction_get_range = nullptr;
+        transaction_set = nullptr;
+        transaction_clear = nullptr;
+        transaction_commit = nullptr;
+        transaction_on_error = nullptr;
+        future_block_until_ready = nullptr;
+        future_get_error = nullptr;
+        future_get_value = nullptr;
+        future_get_keyvalue_array = nullptr;
+        future_destroy = nullptr;
+    }
+
+    mutable std::mutex mutex_;
     bool initialized_ = false;
     bool api_version_selected_ = false;
+    std::string network_setup_error_;
     void* library_ = nullptr;
     std::filesystem::path loaded_library_path_;
     std::thread network_thread_;
@@ -409,6 +458,11 @@ public:
         }
         while (config.route.size() > 1 && config.route.back() == '/') {
             config.route.pop_back();
+        }
+        if (config.timeout_ms == 0 ||
+            config.timeout_ms > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            return std::unexpected<std::string>(
+                "FoundationDB timeout_ms must be between 1 and INT64_MAX");
         }
 
         auto resolved_token = detail::resolve_auth_token(config.auth_token);
@@ -509,8 +563,11 @@ public:
             if (!decoded || decoded->empty()) {
                 return detail::json_error(400, "Bad Request", "Key is required in URL path for PUT update");
             }
-            const bool upsert = (detail::query_param(query, "upsert") == "true" ||
-                                 detail::query_param(query, "upsert") == "1");
+            auto upsert_res = detail::query_param(query, "upsert");
+            if (!upsert_res) {
+                return detail::json_error(400, "Bad Request", upsert_res.error());
+            }
+            const bool upsert = (*upsert_res == "true" || *upsert_res == "1");
             return handle_update(*decoded, request.body, upsert);
         }
 
@@ -537,12 +594,15 @@ private:
     std::int64_t timeout_ms_ = 5000;
     std::string auth_token_;
 
-    static std::string strinc(std::string prefix) {
+    static std::optional<std::string> strinc(std::string prefix) {
+        if (prefix.empty()) {
+            return std::string(1, '\xFF');
+        }
         while (!prefix.empty() && static_cast<unsigned char>(prefix.back()) == 0xFF) {
             prefix.pop_back();
         }
         if (prefix.empty()) {
-            return std::string(1, '\xFF');
+            return std::nullopt;
         }
         prefix.back() = static_cast<char>(static_cast<unsigned char>(prefix.back()) + 1);
         return prefix;
@@ -563,15 +623,19 @@ private:
             ~TrGuard() { if (tr) rt.transaction_destroy(tr); }
         } guard{rt, tr};
 
-        if (timeout_ms_ > 0) {
-            (void)rt.transaction_set_option(
-                tr,
-                FoundationDBRuntime::FDB_TR_OPTION_TIMEOUT,
-                reinterpret_cast<const std::uint8_t*>(&timeout_ms_),
-                static_cast<int>(sizeof(timeout_ms_)));
-        }
-
         while (true) {
+            if (timeout_ms_ > 0) {
+                const auto opt_err = rt.transaction_set_option(
+                    tr,
+                    FoundationDBRuntime::FDB_TR_OPTION_TIMEOUT,
+                    reinterpret_cast<const std::uint8_t*>(&timeout_ms_),
+                    static_cast<int>(sizeof(timeout_ms_)));
+                if (opt_err != 0) {
+                    return std::unexpected<std::string>(
+                        "Could not set FoundationDB transaction timeout: " + rt.error_string(opt_err));
+                }
+            }
+
             const FoundationDBRuntime::fdb_error_t err = fn(rt, tr);
             if (err == 0) return {};
 
@@ -652,15 +716,22 @@ private:
         const std::string& limit_str = *limit_res;
         int limit = 100;
         if (!limit_str.empty()) {
-            try {
-                limit = std::clamp(std::stoi(limit_str), 1, 1000);
-            } catch (...) {
+            int parsed = 0;
+            const char* begin = limit_str.data();
+            const char* end = limit_str.data() + limit_str.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec != std::errc{} || ptr != end || parsed < 1) {
                 return detail::json_error(400, "Bad Request", "Invalid limit parameter");
             }
+            limit = std::min(parsed, 1000);
         }
 
         const std::string begin_key = key_prefix_ + user_prefix;
-        const std::string end_key = strinc(begin_key);
+        const auto end_key_opt = strinc(begin_key);
+        if (!end_key_opt) {
+            return detail::json_error(400, "Bad Request", "Invalid range prefix");
+        }
+        const std::string& end_key = *end_key_opt;
 
         std::vector<std::pair<std::string, std::string>> items;
         bool more = false;

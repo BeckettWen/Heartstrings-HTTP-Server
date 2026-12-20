@@ -21,8 +21,12 @@ struct HeartstringsPqBuffer {
     std::size_t len;
     std::size_t capacity;
 };
+extern "C" {
 using HeartstringsPqCallback =
     std::size_t (*)(void*, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t);
+std::size_t heartstrings_pq_gateway_invoke_trampoline(
+    void*, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t) noexcept;
+}
 
 #ifdef HEARTSTRINGS_PQ_STATIC
 extern "C" {
@@ -57,6 +61,9 @@ class PostQuantumGateway {
     Heartstrings::EncryptedHandler handler_;
     std::string route_;
     std::vector<std::uint8_t> cached_configuration_;
+
+    friend std::size_t heartstrings_pq_gateway_invoke_trampoline(
+        void*, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t) noexcept;
 
     static std::size_t invoke(void* context, const std::uint8_t* input, std::size_t size,
                               std::uint8_t* output, std::size_t capacity) noexcept {
@@ -167,7 +174,7 @@ public:
         }
         const int status = handle_(gateway_, body.data(), body.size(),
                 reinterpret_cast<const std::uint8_t*>(route_.data()), route_.size(),
-                invoke, this, &out);
+                heartstrings_pq_gateway_invoke_trampoline, this, &out);
         if (status == -2) {
             return std::unexpected<std::string>("Post-quantum replay capacity reached");
         }
@@ -187,3 +194,9 @@ public:
         return result;
     }
 };
+
+extern "C" inline std::size_t heartstrings_pq_gateway_invoke_trampoline(
+    void* context, const std::uint8_t* input, std::size_t size,
+    std::uint8_t* output, std::size_t capacity) noexcept {
+    return PostQuantumGateway::invoke(context, input, size, output, capacity);
+}

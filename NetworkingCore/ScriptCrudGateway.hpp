@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <memory>
 #include <poll.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <string>
 #include <string_view>
@@ -72,6 +74,18 @@ public:
             }
             while (entry.route.size() > 1 && entry.route.back() == '/') {
                 entry.route.pop_back();
+            }
+
+            for (char& ch : entry.method) {
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            }
+            const bool valid_method =
+                entry.method == "GET" || entry.method == "POST" ||
+                entry.method == "PUT" || entry.method == "DELETE" ||
+                entry.method == "PATCH" || entry.method == "*";
+            if (!valid_method) {
+                return std::unexpected<std::string>(
+                    "Invalid script CRUD HTTP method: " + entry.method);
             }
 
             std::error_code ec;
@@ -163,6 +177,38 @@ private:
         }
     }
 
+    static bool relocate_above_stdio(int& fd) {
+        if (fd > STDERR_FILENO) return true;
+        const int relocated = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (relocated < 0) return false;
+        ::close(fd);
+        fd = relocated;
+        return true;
+    }
+
+    static ssize_t write_no_sigpipe(int fd, const void* buf, std::size_t len) {
+#if defined(__APPLE__)
+        return ::write(fd, buf, len);
+#else
+        sigset_t block_set;
+        sigemptyset(&block_set);
+        sigaddset(&block_set, SIGPIPE);
+        sigset_t old_set;
+        const bool masked = (::pthread_sigmask(SIG_BLOCK, &block_set, &old_set) == 0);
+        const ssize_t written = ::write(fd, buf, len);
+        const int saved_errno = errno;
+        if (masked) {
+            if (written < 0 && saved_errno == EPIPE) {
+                struct timespec zero_ts{};
+                while (::sigtimedwait(&block_set, nullptr, &zero_ts) > 0) {}
+            }
+            (void)::pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
+        }
+        errno = saved_errno;
+        return written;
+#endif
+    }
+
     httpresponse execute_preset_script(
         const ScriptCrudRoute& route,
         const HTTPRequest& request,
@@ -173,12 +219,27 @@ private:
         if (::pipe(stdin_pipe) != 0) {
             return detail::json_error(500, "Internal Server Error", "Failed to create stdin pipe");
         }
+        if (!relocate_above_stdio(stdin_pipe[0]) || !relocate_above_stdio(stdin_pipe[1])) {
+            ::close(stdin_pipe[0]);
+            ::close(stdin_pipe[1]);
+            return detail::json_error(500, "Internal Server Error", "Failed to relocate stdin pipe");
+        }
         set_cloexec(stdin_pipe[0]);
         set_cloexec(stdin_pipe[1]);
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+        (void)::fcntl(stdin_pipe[1], F_SETNOSIGPIPE, 1);
+#endif
         if (::pipe(stdout_pipe) != 0) {
             ::close(stdin_pipe[0]);
             ::close(stdin_pipe[1]);
             return detail::json_error(500, "Internal Server Error", "Failed to create stdout pipe");
+        }
+        if (!relocate_above_stdio(stdout_pipe[0]) || !relocate_above_stdio(stdout_pipe[1])) {
+            ::close(stdin_pipe[0]);
+            ::close(stdin_pipe[1]);
+            ::close(stdout_pipe[0]);
+            ::close(stdout_pipe[1]);
+            return detail::json_error(500, "Internal Server Error", "Failed to relocate stdout pipe");
         }
         set_cloexec(stdout_pipe[0]);
         set_cloexec(stdout_pipe[1]);
@@ -360,7 +421,7 @@ private:
                     ::close(write_fd);
                     write_fd = -1;
                 } else if ((fds[write_idx].revents & POLLOUT) != 0) {
-                    const ssize_t written = ::write(
+                    const ssize_t written = write_no_sigpipe(
                         write_fd,
                         request.body.data() + write_offset,
                         request.body.size() - write_offset);

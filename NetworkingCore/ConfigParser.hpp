@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -62,6 +63,11 @@ struct ServerConfig {
     std::optional<std::size_t> access_log_memory_bytes;
     std::filesystem::path access_log_file;
     std::string log_format = "text"; // "text" or "json"
+    std::string pattern_detection_mode = "off"; // "off", "shadow", or "enforce"
+    std::filesystem::path pattern_weights_file;
+    std::optional<float> pattern_threshold;
+    std::optional<std::size_t> pattern_max_tracked_ips;
+    std::optional<std::size_t> pattern_min_events_before_enforce;
     std::optional<bool> security_headers;
     std::optional<bool> hsts;
     std::optional<std::uint64_t> hsts_max_age;
@@ -320,6 +326,9 @@ private:
         const std::size_t start = pos_;
         while (!eof()) {
             const char ch = peek();
+            if (ch == '\0') {
+                return std::unexpected<std::string>(error_here("Null byte is not allowed in configuration value"));
+            }
             if (std::isspace(static_cast<unsigned char>(ch)) ||
                 ch == '#' || ch == '(' || ch == ')' || ch == ',') {
                 break;
@@ -810,6 +819,46 @@ private:
                         error_at(val_line, val_col, "Invalid log_format '" + *value + "' (expected text or json)"));
                 }
                 config.log_format = lower;
+            } else if (*directive == "pattern_detection") {
+                const std::string lower = to_lower_copy(*value);
+                if (lower != "off" && lower != "shadow" && lower != "enforce") {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col,
+                            "Invalid pattern_detection '" + *value + "' (expected off, shadow, or enforce)"));
+                }
+                config.pattern_detection_mode = lower;
+            } else if (*directive == "pattern_weights_file") {
+                if (value->empty()) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col, "pattern_weights_file cannot be empty"));
+                }
+                config.pattern_weights_file = std::filesystem::path(std::move(*value));
+            } else if (*directive == "pattern_threshold") {
+                float threshold = 0.0f;
+                const char* begin = value->data();
+                const char* end = value->data() + value->size();
+                const auto [ptr, ec] = std::from_chars(begin, end, threshold);
+                if (ec != std::errc{} || ptr != end || !std::isfinite(threshold) ||
+                    !(0.0f < threshold && threshold < 1.0f)) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col,
+                            "pattern_threshold must be a finite floating-point number strictly between 0.0 and 1.0"));
+                }
+                config.pattern_threshold = threshold;
+            } else if (*directive == "pattern_max_tracked_ips") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed) {
+                    return std::unexpected<std::string>(error_at(val_line, val_col, parsed.error()));
+                }
+                config.pattern_max_tracked_ips = *parsed;
+            } else if (*directive == "pattern_min_events_before_enforce") {
+                auto parsed = parse_positive_size(*value);
+                if (!parsed || *parsed > 16) {
+                    return std::unexpected<std::string>(
+                        error_at(val_line, val_col,
+                            "pattern_min_events_before_enforce must be an integer between 1 and 16"));
+                }
+                config.pattern_min_events_before_enforce = *parsed;
             } else if (*directive == "security_headers") {
                 auto flag = parse_bool(*value);
                 if (!flag) {
@@ -829,6 +878,14 @@ private:
                 }
                 config.hsts_max_age = static_cast<std::uint64_t>(*parsed);
             } else if (*directive == "cache_control") {
+                for (const unsigned char ch : *value) {
+                    if (ch == '\r' || ch == '\n' || ch == '\0' ||
+                        (ch < 0x20 && ch != '\t') || ch == 0x7f) {
+                        return std::unexpected<std::string>(
+                            error_at(val_line, val_col,
+                                     "cache_control must not contain CR, LF, NUL, or control characters"));
+                    }
+                }
                 config.cache_control = std::move(*value);
             } else if (*directive == "health_route") {
                 if (value->empty() || value->front() != '/' ||
@@ -1010,6 +1067,12 @@ private:
             } else {
                 config.mode = config.protocol;
             }
+        }
+
+        if (config.pattern_detection_mode != "off" && config.pattern_weights_file.empty()) {
+            return std::unexpected<std::string>(
+                "Config '" + config.name + "' with pattern_detection='" + config.pattern_detection_mode +
+                "' requires 'pattern_weights_file'");
         }
 
         if (config.db_crud) {

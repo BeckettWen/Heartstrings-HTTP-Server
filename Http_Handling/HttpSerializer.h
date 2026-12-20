@@ -9,6 +9,7 @@
 #include <expected>
 #include <map>
 #include <optional>
+#include <poll.h>
 #include <ranges>
 #include <string>
 #include <tuple>
@@ -281,15 +282,32 @@ public:
     std::expected<void, std::string> writeToBuffer(int& systemSocket) {
         std::size_t bytes_written = 0;
         while (bytes_written < serializedHTTPRequest.size()) {
-            const ssize_t result = write(
+#ifdef MSG_NOSIGNAL
+            const ssize_t result = ::send(
+                systemSocket,
+                serializedHTTPRequest.data() + bytes_written,
+                serializedHTTPRequest.size() - bytes_written,
+                MSG_NOSIGNAL);
+#else
+            const ssize_t result = ::write(
                 systemSocket,
                 serializedHTTPRequest.data() + bytes_written,
                 serializedHTTPRequest.size() - bytes_written);
+#endif
             if (result > 0) {
                 bytes_written += static_cast<std::size_t>(result);
                 continue;
             }
             if (result == -1 && errno == EINTR) continue;
+            if (result == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd pfd{systemSocket, POLLOUT, 0};
+                const int ready = ::poll(&pfd, 1, -1);
+                if (ready < 0 && errno == EINTR) continue;
+                if (ready > 0 && (pfd.revents & POLLOUT) != 0 &&
+                    (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
+                    continue;
+                }
+            }
             return std::unexpected<std::string>("write to the socket failed");
         }
         return {};

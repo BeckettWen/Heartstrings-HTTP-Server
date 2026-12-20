@@ -199,6 +199,8 @@ private:
     int tls_listener_socket_ = -1;
 #if defined(__APPLE__)
     int kqueue_descriptor_ = -1;
+#else
+    int wake_pipe_[2] = {-1, -1};
 #endif
     SSL_CTX* tls_context_ = nullptr;
     std::optional<TLSConfiguration> tls_configuration_;
@@ -424,8 +426,39 @@ private:
         struct kevent trigger{};
         EV_SET(&trigger, response_ready_event_id_, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
         (void)kevent(kqueue_descriptor_, &trigger, 1, nullptr, 0, nullptr);
+#else
+        if (wake_pipe_[1] < 0) return;
+        const char byte = 1;
+        ssize_t written = -1;
+        do {
+            written = write(wake_pipe_[1], &byte, 1);
+        } while (written == -1 && errno == EINTR);
 #endif
     }
+
+#if !defined(__APPLE__)
+    void close_wake_pipe() noexcept {
+        if (wake_pipe_[0] >= 0) {
+            close(wake_pipe_[0]);
+            wake_pipe_[0] = -1;
+        }
+        if (wake_pipe_[1] >= 0) {
+            close(wake_pipe_[1]);
+            wake_pipe_[1] = -1;
+        }
+    }
+
+    void drain_wake_pipe() noexcept {
+        if (wake_pipe_[0] < 0) return;
+        std::array<char, 64> discard{};
+        while (true) {
+            const ssize_t count = read(wake_pipe_[0], discard.data(), discard.size());
+            if (count > 0) continue;
+            if (count == -1 && errno == EINTR) continue;
+            break;
+        }
+    }
+#endif
 
     void enqueue_response_completion(
         const std::shared_ptr<client_connection>& connection,
@@ -743,6 +776,7 @@ private:
         std::size_t pos = headers.find("\r\n");
         if (pos == std::string_view::npos) return std::nullopt;
         pos += 2;
+        std::optional<std::size_t> content_length;
         while (pos < hdr_end) {
             const std::size_t line_end = headers.find("\r\n", pos);
             if (line_end == std::string_view::npos || line_end == pos) break;
@@ -751,21 +785,20 @@ private:
             const std::size_t colon = line.find(':');
             if (colon == std::string_view::npos) continue;
             const std::string_view name = line.substr(0, colon);
-            if (name.size() == 17 &&
-                (name[0] == 't' || name[0] == 'T') &&
-                (name[8] == '-')) {
+            auto iequals = [](std::string_view a, std::string_view b) noexcept -> bool {
+                if (a.size() != b.size()) return false;
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    if (std::tolower(static_cast<unsigned char>(a[i])) != b[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (iequals(name, "transfer-encoding")) {
                 return std::nullopt;
             }
-            if (name.size() != 14) continue;
-            constexpr std::string_view cl_lower = "content-length";
-            bool match = true;
-            for (std::size_t i = 0; i < 14; ++i) {
-                if (std::tolower(static_cast<unsigned char>(name[i])) != cl_lower[i]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (!match) continue;
+            if (!iequals(name, "content-length")) continue;
+            if (content_length.has_value()) return std::nullopt;
             std::string_view val = line.substr(colon + 1);
             while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
             while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
@@ -773,9 +806,9 @@ private:
             const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), len);
             if (ec != std::errc{} || ptr != val.data() + val.size()) return std::nullopt;
             if (len > std::numeric_limits<std::size_t>::max() - hdr_end) return std::nullopt;
-            return hdr_end + len;
+            content_length = hdr_end + len;
         }
-        return hdr_end;
+        return content_length.value_or(hdr_end);
     }
 
     void process_buffered_request(
@@ -875,7 +908,9 @@ private:
             const std::size_t actual_growth = connection->request_bytes.capacity() - old_capacity;
             if (actual_growth > reserved_bytes &&
                 !connection->memory_lease.try_reserve(actual_growth - reserved_bytes)) {
-                connection->memory_lease.release(reserved_bytes);
+                std::vector<std::uint8_t>().swap(connection->request_bytes);
+                connection->memory_lease.release(reserved_bytes + connection->request_buffer_charge);
+                connection->request_buffer_charge = 0;
                 return false;
             }
             if (actual_growth < reserved_bytes) {
@@ -896,11 +931,16 @@ private:
     void handle_plain_client_read(const std::shared_ptr<client_connection>& connection, bool peer_closed) {
         std::array<std::uint8_t, 8192> read_buffer{};
         while (true) {
+            if (connection->close_after_response) return;
             const ssize_t bytes_read = recv(
                 connection->descriptor, read_buffer.data(), read_buffer.size(), 0);
             if (bytes_read > 0) {
                 const std::size_t incoming_size = static_cast<std::size_t>(bytes_read);
                 if (incoming_size > maximum_request_size_ - connection->request_bytes.size()) {
+                    if (connection->request_in_flight || connection->close_after_response) {
+                        connection->close_after_response = true;
+                        return;
+                    }
                     enqueue_immediate_response(connection,
                         httpresponse{
                             .statusCode = 413,
@@ -923,6 +963,7 @@ private:
                     process_buffered_request(connection, false);
                     if (!clients_.contains(connection->descriptor)) return;
                 }
+                if (connection->close_after_response) return;
                 continue;
             }
             if (bytes_read == 0) {
@@ -948,12 +989,17 @@ private:
     void handle_tls_client_read(const std::shared_ptr<client_connection>& connection, bool peer_closed) {
         std::array<std::uint8_t, 8192> read_buffer{};
         while (true) {
+            if (connection->close_after_response) return;
             std::size_t bytes_read = 0;
             ERR_clear_error();
             const int result = SSL_read_ex(
                 connection->ssl_session, read_buffer.data(), read_buffer.size(), &bytes_read);
             if (result == 1 && bytes_read > 0) {
                 if (bytes_read > maximum_request_size_ - connection->request_bytes.size()) {
+                    if (connection->request_in_flight || connection->close_after_response) {
+                        connection->close_after_response = true;
+                        return;
+                    }
                     enqueue_immediate_response(connection,
                         httpresponse{
                             .statusCode = 413,
@@ -976,7 +1022,7 @@ private:
                     process_buffered_request(connection, false);
                     if (!clients_.contains(connection->descriptor)) return;
                 }
-                if (SSL_pending(connection->ssl_session) > 0) continue;
+                if (connection->close_after_response) return;
                 continue;
             }
 
@@ -1300,7 +1346,11 @@ public:
         close_unclaimed_clients();
         if (listener_socket_ >= 0) close(listener_socket_);
         if (tls_listener_socket_ >= 0) close(tls_listener_socket_);
+#if defined(__APPLE__)
         if (kqueue_descriptor_ >= 0) close(kqueue_descriptor_);
+#else
+        close_wake_pipe();
+#endif
         if (tls_context_ != nullptr) SSL_CTX_free(tls_context_);
     }
 
@@ -1420,6 +1470,41 @@ public:
             }
             return std::unexpected<std::string>(registration.error());
         }
+#else
+        if (pipe(wake_pipe_) == -1) {
+            const std::string error = last_socket_error("pipe");
+            close(listener_socket_);
+            listener_socket_ = -1;
+            if (tls_listener_socket_ >= 0) {
+                close(tls_listener_socket_);
+                tls_listener_socket_ = -1;
+            }
+            if (tls_context_ != nullptr) {
+                SSL_CTX_free(tls_context_);
+                tls_context_ = nullptr;
+            }
+            return std::unexpected<std::string>(error);
+        }
+        for (int i = 0; i < 2; ++i) {
+            const int flags = fcntl(wake_pipe_[i], F_GETFL, 0);
+            const int fd_flags = fcntl(wake_pipe_[i], F_GETFD, 0);
+            if (flags == -1 || fcntl(wake_pipe_[i], F_SETFL, flags | O_NONBLOCK) == -1 ||
+                fd_flags == -1 || fcntl(wake_pipe_[i], F_SETFD, fd_flags | FD_CLOEXEC) == -1) {
+                const std::string error = last_socket_error("fcntl wake pipe");
+                close_wake_pipe();
+                close(listener_socket_);
+                listener_socket_ = -1;
+                if (tls_listener_socket_ >= 0) {
+                    close(tls_listener_socket_);
+                    tls_listener_socket_ = -1;
+                }
+                if (tls_context_ != nullptr) {
+                    SSL_CTX_free(tls_context_);
+                    tls_context_ = nullptr;
+                }
+                return std::unexpected<std::string>(error);
+            }
+        }
 #endif
 
         started_ = true;
@@ -1433,6 +1518,7 @@ public:
 
         std::string run_error;
         while (!stop_requested_.load()) {
+#if defined(__APPLE__)
             timespec timeout{0, 100'000'000};
             const int event_count = kevent(
                 kqueue_descriptor_, nullptr, 0, events_.data(), static_cast<int>(events_.size()), &timeout);
@@ -1468,6 +1554,69 @@ public:
                     handle_client_event(descriptor, event.filter, (event.flags & EV_EOF) != 0);
                 }
             }
+#else
+            std::vector<pollfd> poll_fds;
+            poll_fds.reserve(clients_.size() + 3);
+            poll_fds.push_back(pollfd{wake_pipe_[0], POLLIN, 0});
+            poll_fds.push_back(pollfd{listener_socket_, POLLIN, 0});
+            if (tls_listener_socket_ >= 0) {
+                poll_fds.push_back(pollfd{tls_listener_socket_, POLLIN, 0});
+            }
+            for (const auto& [descriptor, connection] : clients_) {
+                short events = POLLIN;
+                if (connection->write_interest) events |= POLLOUT;
+                poll_fds.push_back(pollfd{descriptor, events, 0});
+            }
+
+            const int event_count = poll(poll_fds.data(), static_cast<nfds_t>(poll_fds.size()), 100);
+            if (event_count == -1) {
+                if (errno == EINTR) continue;
+                run_error = last_socket_error("poll wait");
+                break;
+            }
+
+            if (event_count > 0) {
+                for (const pollfd& pfd : poll_fds) {
+                    if (pfd.revents == 0) continue;
+
+                    if (pfd.fd == wake_pipe_[0]) {
+                        drain_wake_pipe();
+                        drain_response_completions();
+                        continue;
+                    }
+                    if (pfd.fd == listener_socket_) {
+                        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                            run_error = "poll listener event failed";
+                            stop_requested_.store(true);
+                        } else if ((pfd.revents & POLLIN) != 0) {
+                            accept_ready_clients(listener_socket_, false);
+                        }
+                        continue;
+                    }
+                    if (tls_listener_socket_ >= 0 && pfd.fd == tls_listener_socket_) {
+                        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                            run_error = "poll TLS listener event failed";
+                            stop_requested_.store(true);
+                        } else if ((pfd.revents & POLLIN) != 0) {
+                            accept_ready_clients(tls_listener_socket_, true);
+                        }
+                        continue;
+                    }
+
+                    if ((pfd.revents & POLLNVAL) != 0) {
+                        close_client(pfd.fd);
+                        continue;
+                    }
+                    const bool peer_closed = (pfd.revents & (POLLHUP | POLLERR)) != 0;
+                    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                        handle_client_event(pfd.fd, read_filter_, peer_closed);
+                    }
+                    if ((pfd.revents & POLLOUT) != 0 && clients_.contains(pfd.fd)) {
+                        handle_client_event(pfd.fd, write_filter_, peer_closed);
+                    }
+                }
+            }
+#endif
             drain_response_completions();
             expire_idle_clients();
             reap_finished_client_tasks(false);

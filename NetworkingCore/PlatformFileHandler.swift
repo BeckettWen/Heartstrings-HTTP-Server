@@ -18,7 +18,7 @@ private func mimeTypeForPath(_ path: UnsafePointer<CChar>) -> StaticString {
         }
         i -= 1
     }
-    guard dotIndex >= 0, dotIndex + 1 < len else {
+    guard dotIndex > 0, path[dotIndex - 1] != 47, dotIndex + 1 < len else {
         return "application/octet-stream"
     }
     let extLen = len - (dotIndex + 1)

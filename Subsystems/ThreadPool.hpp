@@ -39,11 +39,15 @@ namespace Aegis_ThreadPool {
         mutable std::mutex mutex_;
         std::mutex shutdown_mutex_;
         std::condition_variable condition_;
+        std::condition_variable shutdown_complete_cv_;
         std::deque<std::shared_ptr<task_record>> pending_tasks_;
         const std::size_t maximum_concurrent_tasks_;
         std::size_t active_task_count_ = 0;
         bool shutdown_requested_ = false;
+        bool join_in_progress_ = false;
+        bool workers_joined_ = false;
         std::vector<std::jthread> workers_;
+        std::vector<std::thread::id> worker_ids_;
 
         void worker_loop() {
             std::unique_lock lock(mutex_);
@@ -77,9 +81,16 @@ namespace Aegis_ThreadPool {
     public:
         explicit thread_pool(std::size_t maximum_concurrent_tasks = 3)
             : maximum_concurrent_tasks_(maximum_concurrent_tasks == 0 ? 1 : maximum_concurrent_tasks) {
-            workers_.reserve(maximum_concurrent_tasks_);
-            for (std::size_t i = 0; i < maximum_concurrent_tasks_; ++i) {
-                workers_.emplace_back([this] { worker_loop(); });
+            try {
+                workers_.reserve(maximum_concurrent_tasks_);
+                worker_ids_.reserve(maximum_concurrent_tasks_);
+                for (std::size_t i = 0; i < maximum_concurrent_tasks_; ++i) {
+                    workers_.emplace_back([this] { worker_loop(); });
+                    worker_ids_.push_back(workers_.back().get_id());
+                }
+            } catch (...) {
+                (void)shut_down();
+                throw;
             }
         }
 
@@ -143,7 +154,7 @@ namespace Aegis_ThreadPool {
         std::expected<void, thread_StatusCode> shut_down() {
             std::vector<std::jthread> workers_to_join;
             {
-                std::lock_guard shutdown_lock(shutdown_mutex_);
+                std::unique_lock shutdown_lock(shutdown_mutex_);
                 {
                     std::lock_guard lock(mutex_);
                     shutdown_requested_ = true;
@@ -152,28 +163,50 @@ namespace Aegis_ThreadPool {
 
                 const auto self_id = std::this_thread::get_id();
                 bool called_from_worker = false;
-                for (const auto& worker : workers_) {
-                    if (worker.get_id() == self_id) {
+                for (const auto& worker_id : worker_ids_) {
+                    if (worker_id == self_id) {
                         called_from_worker = true;
                         break;
                     }
                 }
-                if (!called_from_worker) {
+                if (called_from_worker) {
+                    return {};
+                }
+
+                if (!workers_.empty()) {
                     workers_to_join = std::move(workers_);
+                    join_in_progress_ = true;
+                } else if (join_in_progress_) {
+                    shutdown_complete_cv_.wait(shutdown_lock, [this] {
+                        return workers_joined_;
+                    });
+                    return {};
+                } else {
+                    workers_joined_ = true;
+                    shutdown_complete_cv_.notify_all();
+                    return {};
                 }
             }
 
             // Join outside both mutexes so concurrent callers are never blocked on shutdown_mutex_.
+            std::expected<void, thread_StatusCode> result{};
             for (auto& worker : workers_to_join) {
                 if (worker.joinable()) {
                     try {
                         worker.join();
                     } catch (...) {
-                        return std::unexpected<thread_StatusCode>(Cleanup_Failure);
+                        result = std::unexpected<thread_StatusCode>(Cleanup_Failure);
                     }
                 }
             }
-            return {};
+            {
+                std::lock_guard shutdown_lock(shutdown_mutex_);
+                worker_ids_.clear();
+                join_in_progress_ = false;
+                workers_joined_ = true;
+            }
+            shutdown_complete_cv_.notify_all();
+            return result;
         }
 
         std::expected<void, thread_StatusCode> execute_task(const task_handle& task) {

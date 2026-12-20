@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -12,10 +14,35 @@
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include "../NetworkingCore/Heartstrings.hpp"
+
+#ifdef __APPLE__
+extern "C" std::int32_t heartstrings_swift_prepare_file_response(
+    const char* path,
+    std::int32_t is_get_request,
+    std::int32_t* descriptor_out,
+    std::uint64_t* size_out,
+    char* content_type_out,
+    std::uint32_t content_type_capacity) {
+    if (!path || !descriptor_out || !size_out) return 1;
+    struct stat st {};
+    if (::stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 1;
+    *size_out = static_cast<std::uint64_t>(st.st_size);
+    *descriptor_out = is_get_request ? ::open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (is_get_request && *descriptor_out < 0) return 1;
+    if (content_type_out && content_type_capacity > 0) {
+        std::snprintf(
+            content_type_out,
+            static_cast<std::size_t>(content_type_capacity),
+            "text/plain; charset=utf-8");
+    }
+    return 0;
+}
+#endif
 
 TEST(PortableServer, streams_large_file_after_receive_backpressure) {
     std::string body(2 * 1024 * 1024 + 13, '\0');

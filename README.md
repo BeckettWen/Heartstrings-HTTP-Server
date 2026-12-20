@@ -4,7 +4,7 @@
 
 Heartstrings is a C++23 HTTP/HTTPS server with a native macOS `kqueue` backend and a portable POSIX `poll` backend. It includes a self-written HTTP/1.x request parser and response serializer, a custom non-JSON config parser, host/subdomain and URL path routing, optional OpenSSL TLS with toggleable hybrid post-quantum key exchange (`X25519MLKEM768`), an optional Rust OHTTP post-quantum module, a bounded macOS task scheduler, and an Aegis-backed macOS request-storage adapter.
 
-The overall project version is defined in [`ProjectVersionInfo.h`](ProjectVersionInfo.h): **Solstice 1.5 (Release)**. `Subsystems/VersionInfo.h` describes the subsystem version separately (**Selenium 10286 (Release)**); it is not the X-18 project version.
+The overall project version is defined in [`ProjectVersionInfo.h`](ProjectVersionInfo.h) (currently **Alpenglow (Beta)**), which is the single source of truth used by `ServerMain.cpp` at runtime. `Subsystems/VersionInfo.h` describes the subsystem version separately (**Selenium 10286 (Release)**); it is not the X-18 project version.
 
 ## Project layout
 

@@ -291,6 +291,22 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
         }
+        if (cfg.pattern_detection_mode != "off") {
+            const auto pattern_mode = (cfg.pattern_detection_mode == "enforce")
+                ? Heartstrings::PatternDetectionMode::Enforce
+                : Heartstrings::PatternDetectionMode::Shadow;
+            const std::filesystem::path weights_path = resolve_path(config_dir, cfg.pattern_weights_file);
+            const std::size_t max_tracked = cfg.pattern_max_tracked_ips.value_or(
+                Heartstrings::ConnectionPatternGuard::default_max_tracked_ips);
+            const std::size_t min_events = cfg.pattern_min_events_before_enforce.value_or(
+                Heartstrings::ConnectionPatternGuard::default_min_events_before_enforce);
+            if (auto res = server->configure_pattern_detection(
+                    pattern_mode, weights_path, cfg.pattern_threshold, max_tracked, min_events);
+                !res) {
+                std::cerr << "[" << cfg.name << "] configure_pattern_detection failed: " << res.error() << "\n";
+                return 1;
+            }
+        }
         if (cfg.security_headers) {
             if (auto res = server->set_security_headers(*cfg.security_headers); !res) {
                 std::cerr << "[" << cfg.name << "] set_security_headers failed: " << res.error() << "\n";
@@ -501,8 +517,8 @@ int main(int argc, char* argv[]) {
     } watcher_guard{shutdown_watcher_done, instances};
 
     const ProjectVersionInfo version_info{};
-    std::cout << "Heartstrings HTTP Server " << version_info.version << " "
-              << version_info.minor_version << " (" << version_info.channel << ")\n";
+    std::cout << "Heartstrings HTTP Server " << version_info.version
+              << " (" << version_info.channel << ")\n";
 
     for (const auto& instance : instances) {
         std::cout << "[" << instance.config.name << "] listening ("

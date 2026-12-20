@@ -172,6 +172,9 @@ private:
     }
 
     static bool is_safe_relative_subpath(std::string_view rel) {
+        if (!rel.empty() && rel.front() == '/') {
+            return false;
+        }
         if (rel.find('\0') != std::string_view::npos ||
             rel.find('\\') != std::string_view::npos) {
             return false;
@@ -269,6 +272,9 @@ private:
         }
 
         if (!best_match) return std::nullopt;
+        while (!best_relative.empty() && best_relative.front() == '/') {
+            best_relative.erase(best_relative.begin());
+        }
         if (!is_safe_relative_subpath(best_relative)) return std::nullopt;
         auto decoded = percent_decode(best_relative);
         if (!decoded || !is_safe_relative_subpath(*decoded)) return std::nullopt;
