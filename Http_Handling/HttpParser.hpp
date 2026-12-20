@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cctype>
 #include <cstddef>
@@ -93,16 +94,23 @@ class HTTPParser {
 private:
     Data owned_data_;
     std::span<const std::uint8_t> data_;
+    bool owns_data_ = false;
     std::size_t cursor_ = 0;
     std::size_t maximum_body_size_;
     std::size_t maximum_header_size_;
     std::size_t maximum_header_count_;
 
-    static constexpr std::string_view token_characters =
-        "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
     static bool is_token_character(unsigned char character) noexcept {
-        return token_characters.find(static_cast<char>(character)) != std::string_view::npos;
+        static constexpr std::array<bool, 256> table = []() constexpr noexcept {
+            std::array<bool, 256> t{};
+            constexpr std::string_view chars =
+                "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+            for (const char ch : chars) {
+                t[static_cast<unsigned char>(ch)] = true;
+            }
+            return t;
+        }();
+        return table[character];
     }
 
     static bool is_hex_digit(unsigned char character) noexcept {
@@ -178,7 +186,11 @@ private:
         return !extensions.empty();
     }
 
-    std::expected<void, HTTPParserError> skip_leading_empty_lines() {
+    static constexpr std::size_t max_leading_empty_lines = 1;
+
+    std::expected<std::size_t, HTTPParserError> skip_leading_empty_lines() {
+        std::size_t skipped_lines = 0;
+        std::size_t skipped_bytes = 0;
         while (cursor_ < data_.size()) {
             if (data_[cursor_] == '\n') {
                 return std::unexpected(HTTPParserError::InvalidLineEnding);
@@ -190,9 +202,16 @@ private:
             if (data_[cursor_ + 1] != '\n') {
                 return std::unexpected(HTTPParserError::InvalidLineEnding);
             }
+            if (++skipped_lines > max_leading_empty_lines) {
+                return std::unexpected(HTTPParserError::InvalidStartLine);
+            }
             cursor_ += 2;
+            skipped_bytes += 2;
+            if (skipped_bytes > maximum_header_size_) {
+                return std::unexpected(HTTPParserError::HeadersTooLarge);
+            }
         }
-        return {};
+        return skipped_bytes;
     }
 
     std::expected<std::string, HTTPParserError> read_line() {
@@ -380,6 +399,7 @@ public:
         std::size_t maximum_header_count = default_maximum_header_count)
         : owned_data_(std::move(data)),
           data_(owned_data_),
+          owns_data_(true),
           maximum_body_size_(maximum_body_size),
           maximum_header_size_(maximum_header_size),
           maximum_header_count_(maximum_header_count) {}
@@ -390,9 +410,61 @@ public:
         std::size_t maximum_header_size = default_maximum_header_size,
         std::size_t maximum_header_count = default_maximum_header_count)
         : data_(view),
+          owns_data_(false),
           maximum_body_size_(maximum_body_size),
           maximum_header_size_(maximum_header_size),
           maximum_header_count_(maximum_header_count) {}
+
+    HTTPParser(const HTTPParser& other)
+        : owned_data_(other.owned_data_),
+          data_(other.owns_data_ ? std::span<const std::uint8_t>(owned_data_) : other.data_),
+          owns_data_(other.owns_data_),
+          cursor_(other.cursor_),
+          maximum_body_size_(other.maximum_body_size_),
+          maximum_header_size_(other.maximum_header_size_),
+          maximum_header_count_(other.maximum_header_count_) {}
+
+    HTTPParser& operator=(const HTTPParser& other) {
+        if (this == &other) return *this;
+        owned_data_ = other.owned_data_;
+        owns_data_ = other.owns_data_;
+        data_ = owns_data_ ? std::span<const std::uint8_t>(owned_data_) : other.data_;
+        cursor_ = other.cursor_;
+        maximum_body_size_ = other.maximum_body_size_;
+        maximum_header_size_ = other.maximum_header_size_;
+        maximum_header_count_ = other.maximum_header_count_;
+        return *this;
+    }
+
+    HTTPParser(HTTPParser&& other) noexcept
+        : owned_data_(std::move(other.owned_data_)),
+          data_(other.owns_data_ ? std::span<const std::uint8_t>(owned_data_) : other.data_),
+          owns_data_(other.owns_data_),
+          cursor_(other.cursor_),
+          maximum_body_size_(other.maximum_body_size_),
+          maximum_header_size_(other.maximum_header_size_),
+          maximum_header_count_(other.maximum_header_count_) {
+        other.data_ = {};
+        other.owns_data_ = false;
+        other.cursor_ = 0;
+    }
+
+    HTTPParser& operator=(HTTPParser&& other) noexcept {
+        if (this == &other) return *this;
+        owned_data_ = std::move(other.owned_data_);
+        owns_data_ = other.owns_data_;
+        data_ = owns_data_ ? std::span<const std::uint8_t>(owned_data_) : other.data_;
+        cursor_ = other.cursor_;
+        maximum_body_size_ = other.maximum_body_size_;
+        maximum_header_size_ = other.maximum_header_size_;
+        maximum_header_count_ = other.maximum_header_count_;
+        other.data_ = {};
+        other.owns_data_ = false;
+        other.cursor_ = 0;
+        return *this;
+    }
+
+    ~HTTPParser() = default;
 
     // Returns the byte offset immediately after the CRLFCRLF header terminator,
     // or std::nullopt if the headers are still incomplete.
@@ -411,16 +483,17 @@ public:
     }
 
     std::expected<HTTPRequest, HTTPParserError> parse() {
-        if (auto leading_lines = skip_leading_empty_lines(); !leading_lines) {
-            return std::unexpected(leading_lines.error());
+        auto leading_bytes = skip_leading_empty_lines();
+        if (!leading_bytes) {
+            return std::unexpected(leading_bytes.error());
         }
 
         auto start_line = read_line();
         if (!start_line) return std::unexpected(start_line.error());
-        std::size_t header_section_size = start_line->size() + 2;
-        if (header_section_size > maximum_header_size_) {
+        if (start_line->size() + 2 > maximum_header_size_ - *leading_bytes) {
             return std::unexpected(HTTPParserError::HeadersTooLarge);
         }
+        std::size_t header_section_size = *leading_bytes + start_line->size() + 2;
 
         const std::size_t first_space = start_line->find(' ');
         const std::size_t second_space = first_space == std::string::npos
@@ -451,7 +524,7 @@ public:
             return std::unexpected(HTTPParserError::UnsupportedHttpVersion);
         }
 
-        std::unordered_map<std::string, std::size_t> header_counts;
+        std::size_t host_header_count = 0;
         std::vector<std::string> content_length_values;
         std::vector<std::string> transfer_encoding_values;
         std::size_t header_count = 0;
@@ -471,7 +544,7 @@ public:
 
             const std::string& name = header->first;
             const std::string& value = header->second;
-            ++header_counts[name];
+            if (name == "host") ++host_header_count;
             if (++header_count > maximum_header_count_) {
                 return std::unexpected(HTTPParserError::HeadersTooLarge);
             }
@@ -483,11 +556,11 @@ public:
             if (existing == request.headers.end()) {
                 request.headers.emplace(name, value);
             } else {
-                existing->second += ", " + value;
+                existing->second += (name == "cookie" ? "; " : ", ") + value;
             }
         }
 
-        if (header_counts["host"] > 1) {
+        if (host_header_count > 1) {
             return std::unexpected(HTTPParserError::InvalidHeaderSyntax);
         }
         if (request.version == "HTTP/1.1") {
@@ -546,6 +619,7 @@ public:
     std::expected<void, std::string> inputData(Data& input_data) {
         owned_data_ = input_data;
         data_ = owned_data_;
+        owns_data_ = true;
         cursor_ = 0;
         return {};
     }
@@ -553,6 +627,7 @@ public:
     void inputView(std::span<const std::uint8_t> view) noexcept {
         owned_data_.clear();
         data_ = view;
+        owns_data_ = false;
         cursor_ = 0;
     }
 };

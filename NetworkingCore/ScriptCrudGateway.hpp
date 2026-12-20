@@ -1,15 +1,19 @@
 #pragma once
 
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
@@ -37,8 +41,8 @@ struct ScriptCrudConfig {
     std::string auth_token;
 };
 
-// Executes server-configured, allowlisted preset CRUD scripts via fork/execv + pipes.
-// Client input is passed strictly through stdin and environment metadata — never via shell interpolation.
+// Executes server-configured, allowlisted preset CRUD scripts via posix_spawn + pipes.
+// Client input is passed strictly through stdin and a minimal allowlisted environment — never via shell interpolation.
 class ScriptCrudGateway {
 public:
     static std::expected<std::shared_ptr<ScriptCrudGateway>, std::string> create(
@@ -53,10 +57,15 @@ public:
             return std::unexpected<std::string>("Script CRUD max_output_bytes must be > 0");
         }
 
+        auto resolved_token = detail::resolve_auth_token(config.auth_token);
+        if (!resolved_token) {
+            return std::unexpected<std::string>(resolved_token.error());
+        }
+
         auto gateway = std::shared_ptr<ScriptCrudGateway>(new ScriptCrudGateway());
         gateway->timeout_ms_ = config.timeout_ms;
         gateway->max_output_bytes_ = config.max_output_bytes;
-        gateway->auth_token_ = detail::resolve_auth_token(config.auth_token);
+        gateway->auth_token_ = std::move(*resolved_token);
 
         for (auto& entry : config.routes) {
             if (entry.route.empty() || entry.route.front() != '/' ||
@@ -65,6 +74,18 @@ public:
             }
             while (entry.route.size() > 1 && entry.route.back() == '/') {
                 entry.route.pop_back();
+            }
+
+            for (char& ch : entry.method) {
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            }
+            const bool valid_method =
+                entry.method == "GET" || entry.method == "POST" ||
+                entry.method == "PUT" || entry.method == "DELETE" ||
+                entry.method == "PATCH" || entry.method == "*";
+            if (!valid_method) {
+                return std::unexpected<std::string>(
+                    "Invalid script CRUD HTTP method: " + entry.method);
             }
 
             std::error_code ec;
@@ -149,6 +170,45 @@ private:
         }
     }
 
+    static void set_cloexec(int fd) {
+        const int flags = ::fcntl(fd, F_GETFD, 0);
+        if (flags != -1) {
+            (void)::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+        }
+    }
+
+    static bool relocate_above_stdio(int& fd) {
+        if (fd > STDERR_FILENO) return true;
+        const int relocated = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (relocated < 0) return false;
+        ::close(fd);
+        fd = relocated;
+        return true;
+    }
+
+    static ssize_t write_no_sigpipe(int fd, const void* buf, std::size_t len) {
+#if defined(__APPLE__)
+        return ::write(fd, buf, len);
+#else
+        sigset_t block_set;
+        sigemptyset(&block_set);
+        sigaddset(&block_set, SIGPIPE);
+        sigset_t old_set;
+        const bool masked = (::pthread_sigmask(SIG_BLOCK, &block_set, &old_set) == 0);
+        const ssize_t written = ::write(fd, buf, len);
+        const int saved_errno = errno;
+        if (masked) {
+            if (written < 0 && saved_errno == EPIPE) {
+                struct timespec zero_ts{};
+                while (::sigtimedwait(&block_set, nullptr, &zero_ts) > 0) {}
+            }
+            (void)::pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
+        }
+        errno = saved_errno;
+        return written;
+#endif
+    }
+
     httpresponse execute_preset_script(
         const ScriptCrudRoute& route,
         const HTTPRequest& request,
@@ -159,11 +219,30 @@ private:
         if (::pipe(stdin_pipe) != 0) {
             return detail::json_error(500, "Internal Server Error", "Failed to create stdin pipe");
         }
+        if (!relocate_above_stdio(stdin_pipe[0]) || !relocate_above_stdio(stdin_pipe[1])) {
+            ::close(stdin_pipe[0]);
+            ::close(stdin_pipe[1]);
+            return detail::json_error(500, "Internal Server Error", "Failed to relocate stdin pipe");
+        }
+        set_cloexec(stdin_pipe[0]);
+        set_cloexec(stdin_pipe[1]);
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+        (void)::fcntl(stdin_pipe[1], F_SETNOSIGPIPE, 1);
+#endif
         if (::pipe(stdout_pipe) != 0) {
             ::close(stdin_pipe[0]);
             ::close(stdin_pipe[1]);
             return detail::json_error(500, "Internal Server Error", "Failed to create stdout pipe");
         }
+        if (!relocate_above_stdio(stdout_pipe[0]) || !relocate_above_stdio(stdout_pipe[1])) {
+            ::close(stdin_pipe[0]);
+            ::close(stdin_pipe[1]);
+            ::close(stdout_pipe[0]);
+            ::close(stdout_pipe[1]);
+            return detail::json_error(500, "Internal Server Error", "Failed to relocate stdout pipe");
+        }
+        set_cloexec(stdout_pipe[0]);
+        set_cloexec(stdout_pipe[1]);
 
         const std::string script_str = route.script_path.string();
         std::string ext = route.script_path.extension().string();
@@ -197,38 +276,93 @@ private:
             content_type = ct->second;
         }
 
-        const pid_t pid = ::fork();
-        if (pid < 0) {
+        // Build argv and a minimal, allowlisted environment strictly BEFORE spawning
+        // so no parent secrets are leaked and no allocations occur in a child process.
+        std::vector<char*> argv_ptrs;
+        argv_ptrs.reserve(argv_storage.size() + 1);
+        for (auto& arg : argv_storage) {
+            argv_ptrs.push_back(arg.data());
+        }
+        argv_ptrs.push_back(nullptr);
+
+        std::vector<std::string> env_storage;
+        const char* host_path = std::getenv("PATH");
+        env_storage.push_back(
+            std::string("PATH=") + (host_path != nullptr && *host_path != '\0'
+                                        ? host_path
+                                        : "/usr/local/bin:/usr/bin:/bin"));
+        for (const char* safe_key : {"TMPDIR", "LANG", "LC_ALL"}) {
+            if (const char* val = std::getenv(safe_key); val != nullptr) {
+                env_storage.push_back(std::string(safe_key) + "=" + val);
+            }
+        }
+        env_storage.push_back("HEARTSTRINGS_METHOD=" + request.method);
+        env_storage.push_back("HEARTSTRINGS_PATH=" + std::string(path));
+        env_storage.push_back("HEARTSTRINGS_QUERY=" + std::string(query));
+        env_storage.push_back("HEARTSTRINGS_CONTENT_TYPE=" + content_type);
+
+        std::vector<char*> env_ptrs;
+        env_ptrs.reserve(env_storage.size() + 1);
+        for (auto& entry : env_storage) {
+            env_ptrs.push_back(entry.data());
+        }
+        env_ptrs.push_back(nullptr);
+
+        posix_spawn_file_actions_t file_actions;
+        if (::posix_spawn_file_actions_init(&file_actions) != 0) {
             ::close(stdin_pipe[0]);
             ::close(stdin_pipe[1]);
             ::close(stdout_pipe[0]);
             ::close(stdout_pipe[1]);
-            return detail::json_error(500, "Internal Server Error", "Failed to fork script process");
+            return detail::json_error(500, "Internal Server Error", "Failed to initialize spawn file actions");
+        }
+        posix_spawnattr_t spawn_attr;
+        if (::posix_spawnattr_init(&spawn_attr) != 0) {
+            ::posix_spawn_file_actions_destroy(&file_actions);
+            ::close(stdin_pipe[0]);
+            ::close(stdin_pipe[1]);
+            ::close(stdout_pipe[0]);
+            ::close(stdout_pipe[1]);
+            return detail::json_error(500, "Internal Server Error", "Failed to initialize spawn attributes");
         }
 
-        if (pid == 0) {
-            // Child process
-            ::dup2(stdin_pipe[0], STDIN_FILENO);
-            ::dup2(stdout_pipe[1], STDOUT_FILENO);
+        int spawn_setup_err = 0;
+        spawn_setup_err |= ::posix_spawn_file_actions_adddup2(&file_actions, stdin_pipe[0], STDIN_FILENO);
+        spawn_setup_err |= ::posix_spawn_file_actions_adddup2(&file_actions, stdout_pipe[1], STDOUT_FILENO);
+        short spawn_flags = POSIX_SPAWN_SETPGROUP;
+        spawn_setup_err |= ::posix_spawnattr_setpgroup(&spawn_attr, 0);
+#if defined(__APPLE__) && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        spawn_setup_err |= ::posix_spawn_file_actions_addinherit_np(&file_actions, STDERR_FILENO);
+        spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#else
+        spawn_setup_err |= ::posix_spawn_file_actions_addclose(&file_actions, stdin_pipe[0]);
+        spawn_setup_err |= ::posix_spawn_file_actions_addclose(&file_actions, stdin_pipe[1]);
+        spawn_setup_err |= ::posix_spawn_file_actions_addclose(&file_actions, stdout_pipe[0]);
+        spawn_setup_err |= ::posix_spawn_file_actions_addclose(&file_actions, stdout_pipe[1]);
+#endif
+        spawn_setup_err |= ::posix_spawnattr_setflags(&spawn_attr, spawn_flags);
+
+        pid_t pid = -1;
+        int spawn_err = spawn_setup_err;
+        if (spawn_err == 0) {
+            spawn_err = ::posix_spawn(
+                &pid,
+                argv_ptrs[0],
+                &file_actions,
+                &spawn_attr,
+                argv_ptrs.data(),
+                env_ptrs.data());
+        }
+
+        ::posix_spawnattr_destroy(&spawn_attr);
+        ::posix_spawn_file_actions_destroy(&file_actions);
+
+        if (spawn_err != 0) {
             ::close(stdin_pipe[0]);
             ::close(stdin_pipe[1]);
             ::close(stdout_pipe[0]);
             ::close(stdout_pipe[1]);
-
-            ::setenv("HEARTSTRINGS_METHOD", request.method.c_str(), 1);
-            ::setenv("HEARTSTRINGS_PATH", std::string(path).c_str(), 1);
-            ::setenv("HEARTSTRINGS_QUERY", std::string(query).c_str(), 1);
-            ::setenv("HEARTSTRINGS_CONTENT_TYPE", content_type.c_str(), 1);
-
-            std::vector<char*> argv_ptrs;
-            argv_ptrs.reserve(argv_storage.size() + 1);
-            for (auto& arg : argv_storage) {
-                argv_ptrs.push_back(arg.data());
-            }
-            argv_ptrs.push_back(nullptr);
-
-            ::execv(argv_ptrs[0], argv_ptrs.data());
-            ::_exit(127);
+            return detail::json_error(500, "Internal Server Error", "Failed to spawn script process");
         }
 
         // Parent process
@@ -248,6 +382,7 @@ private:
         std::string output;
         bool timed_out = false;
         bool output_exceeded = false;
+        bool io_error = false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
 
         while (write_fd >= 0 || read_fd >= 0) {
@@ -275,24 +410,31 @@ private:
             const int ready = ::poll(fds, count, std::max(1, std::min(remaining_ms, 50)));
             if (ready < 0) {
                 if (errno == EINTR) continue;
+                io_error = true;
                 break;
             }
             if (ready == 0) continue;
 
-            if (write_idx >= 0 && (fds[write_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
-                const ssize_t written = ::write(
-                    write_fd,
-                    request.body.data() + write_offset,
-                    request.body.size() - write_offset);
-                if (written > 0) {
-                    write_offset += static_cast<std::size_t>(written);
-                    if (write_offset >= request.body.size()) {
+            if (write_idx >= 0) {
+                if ((fds[write_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    // Child closed stdin early; close without writing to avoid SIGPIPE.
+                    ::close(write_fd);
+                    write_fd = -1;
+                } else if ((fds[write_idx].revents & POLLOUT) != 0) {
+                    const ssize_t written = write_no_sigpipe(
+                        write_fd,
+                        request.body.data() + write_offset,
+                        request.body.size() - write_offset);
+                    if (written > 0) {
+                        write_offset += static_cast<std::size_t>(written);
+                        if (write_offset >= request.body.size()) {
+                            ::close(write_fd);
+                            write_fd = -1;
+                        }
+                    } else if (written == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                         ::close(write_fd);
                         write_fd = -1;
                     }
-                } else if (written == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    ::close(write_fd);
-                    write_fd = -1;
                 }
             }
 
@@ -315,33 +457,48 @@ private:
         if (write_fd >= 0) ::close(write_fd);
         if (read_fd >= 0) ::close(read_fd);
 
+        auto kill_and_reap = [pid](int& out_status) {
+            (void)::kill(-pid, SIGKILL);
+            (void)::kill(pid, SIGKILL);
+            while (::waitpid(pid, &out_status, 0) < 0 && errno == EINTR) {}
+        };
+
         int status = 0;
-        if (timed_out || output_exceeded) {
-            ::kill(pid, SIGKILL);
-            (void)::waitpid(pid, &status, 0);
+        if (timed_out || output_exceeded || io_error) {
+            kill_and_reap(status);
             if (timed_out) {
                 return detail::json_error(504, "Gateway Timeout", "CRUD script timed out");
             }
-            return detail::json_error(502, "Bad Gateway", "CRUD script output exceeded maximum size");
+            if (output_exceeded) {
+                return detail::json_error(502, "Bad Gateway", "CRUD script output exceeded maximum size");
+            }
+            return detail::json_error(500, "Internal Server Error", "CRUD script I/O error");
         }
 
-        // Wait for child to exit within remaining deadline
+        // Wait for child to exit within remaining deadline using short progressive backoff
+        bool reaped = false;
+        useconds_t backoff_us = 100;
         while (true) {
             const pid_t w = ::waitpid(pid, &status, WNOHANG);
-            if (w == pid) break;
+            if (w == pid) {
+                reaped = true;
+                break;
+            }
             if (w < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
-                ::kill(pid, SIGKILL);
-                (void)::waitpid(pid, &status, 0);
+                kill_and_reap(status);
                 return detail::json_error(504, "Gateway Timeout", "CRUD script timed out");
             }
-            ::usleep(5000);
+            ::usleep(backoff_us);
+            if (backoff_us < 1000) {
+                backoff_us = std::min<useconds_t>(backoff_us * 2, 1000);
+            }
         }
 
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (!reaped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             return detail::json_error(500, "Internal Server Error",
                 "CRUD script exited with non-zero status");
         }

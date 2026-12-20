@@ -615,3 +615,52 @@ TEST(Tier3Hardening, inMemoryAccessLogHealthMetricsCustom404AndHttpsRedirect) {
         ASSERT_TRUE(run_result.has_value()) << run_result.error();
     }
 }
+
+TEST(Tier1Hardening, InvalidHostOnHttpsRedirectClosesConnection) {
+    socket_native redirector(0);
+    ASSERT_TRUE(redirector.set_redirect_https_port(8443));
+    ASSERT_TRUE(redirector.start());
+    const int port = redirector.port();
+
+    std::expected<void, std::string> run_result;
+    std::jthread t([&] { run_result = redirector.run(); });
+
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    timeval timeout{.tv_sec = 2, .tv_usec = 0};
+    ASSERT_EQ(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), 0);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<std::uint16_t>(port));
+    ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+
+    const std::string req =
+        "GET / HTTP/1.1\r\n"
+        "Host: bad host\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    ASSERT_EQ(::send(fd, req.data(), req.size(), 0), static_cast<ssize_t>(req.size()));
+
+    std::string response;
+    std::array<char, 2048> buf{};
+    ssize_t last_recv = -1;
+    while (true) {
+        last_recv = ::recv(fd, buf.data(), buf.size(), 0);
+        if (last_recv > 0) {
+            response.append(buf.data(), static_cast<std::size_t>(last_recv));
+            continue;
+        }
+        if (last_recv < 0 && errno == EINTR) continue;
+        break;
+    }
+    ::close(fd);
+
+    redirector.stop();
+    t.join();
+    ASSERT_TRUE(run_result.has_value()) << run_result.error();
+
+    EXPECT_EQ(last_recv, 0);
+    EXPECT_NE(response.find("400 Bad Request"), std::string::npos);
+    EXPECT_NE(response.find("Connection: close"), std::string::npos);
+}

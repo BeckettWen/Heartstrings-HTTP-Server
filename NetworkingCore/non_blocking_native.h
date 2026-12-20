@@ -43,7 +43,6 @@
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
 #include "../Subsystems/StateMachine.hpp"
-#include "../Subsystems/Aegis.hpp"
 #include "../Subsystems/ThreadPool.hpp"
 #include "../Subsystems/IPRateLimiter.hpp"
 #include "ApplicationHandler.hpp"
@@ -58,21 +57,18 @@ struct TLSConfiguration {
     bool enable_post_quantum = true;
 };
 
-// Owns one request's Aegis allocation. The normal allocator reads back whole
-// 1 MiB chunks, so the original byte count is retained to return only request data.
-class AegisHttpRequestStorage {
+// In-project request payload storage, replacing the legacy Aegis subsystem.
+class HttpRequestStorage {
 private:
-    Aegis_MemoryManager::Aegis_allocator memory_manager_;
     mutable std::mutex mutex_;
-    std::size_t allocation_index_ = 0;
-    std::size_t byte_count_ = 0;
+    std::vector<std::uint8_t> stored_bytes_;
     bool storage_attempted_ = false;
     bool storage_succeeded_ = false;
 
 public:
-    AegisHttpRequestStorage() = default;
-    AegisHttpRequestStorage(const AegisHttpRequestStorage&) = delete;
-    AegisHttpRequestStorage& operator=(const AegisHttpRequestStorage&) = delete;
+    HttpRequestStorage() = default;
+    HttpRequestStorage(const HttpRequestStorage&) = delete;
+    HttpRequestStorage& operator=(const HttpRequestStorage&) = delete;
 
     std::expected<void, std::string> store(const std::vector<std::uint8_t>& request_data) {
         std::lock_guard lock(mutex_);
@@ -82,12 +78,7 @@ public:
         storage_attempted_ = true;
 
         try {
-            allocation_index_ = memory_manager_.allocateMemory_Optimized(request_data.size());
-            auto write_result = memory_manager_.writeDataToMemory_Optimized(allocation_index_, request_data);
-            if (!write_result) {
-                return std::unexpected<std::string>(write_result.error());
-            }
-            byte_count_ = request_data.size();
+            stored_bytes_ = request_data;
             storage_succeeded_ = true;
             return {};
         } catch (const std::exception& error) {
@@ -102,25 +93,14 @@ public:
         }
 
         try {
-            auto stored_bytes = memory_manager_.readData_Optimized(allocation_index_);
-            if (!stored_bytes) {
-                return std::unexpected<std::string>(stored_bytes.error());
-            }
-            if (stored_bytes->size() < byte_count_) {
-                return std::unexpected<std::string>("Aegis returned fewer bytes than the request size");
-            }
-
-            std::vector<std::uint8_t> request_data;
-            request_data.reserve(byte_count_);
-            for (std::size_t index = 0; index < byte_count_; ++index) {
-                request_data.push_back(std::to_integer<std::uint8_t>((*stored_bytes)[index]));
-            }
-            return request_data;
+            return stored_bytes_;
         } catch (const std::exception& error) {
             return std::unexpected<std::string>(error.what());
         }
     }
 };
+
+using AegisHttpRequestStorage = HttpRequestStorage;
 
 class socket_native {
 private:
@@ -155,6 +135,9 @@ private:
         std::size_t response_memory_charge = 0;
         std::string response_version = "HTTP/1.1";
         std::vector<std::uint8_t> request_bytes;
+        std::size_t scanned_for_header_end = 0;
+        std::optional<std::size_t> header_end;
+        std::optional<std::size_t> expected_request_bytes;
         std::optional<std::chrono::steady_clock::time_point> request_read_started;
         std::vector<std::uint8_t> response_bytes;
         std::size_t response_offset = 0;
@@ -189,7 +172,6 @@ private:
     static constexpr std::size_t maximum_request_size_ = 16 * 1024 * 1024;
     static constexpr std::size_t default_maximum_connections_ = 128;
     static constexpr std::size_t default_memory_budget_ = 512 * 1024 * 1024;
-    static constexpr std::size_t aegis_memory_chunk_size_ = 1024 * 1024;
     static constexpr std::size_t file_transfer_chunk_size_ = 64 * 1024;
     static constexpr std::size_t maximum_events_ = 64;
     static constexpr uintptr_t response_ready_event_id_ = 1;
@@ -217,6 +199,8 @@ private:
     int tls_listener_socket_ = -1;
 #if defined(__APPLE__)
     int kqueue_descriptor_ = -1;
+#else
+    int wake_pipe_[2] = {-1, -1};
 #endif
     SSL_CTX* tls_context_ = nullptr;
     std::optional<TLSConfiguration> tls_configuration_;
@@ -442,8 +426,39 @@ private:
         struct kevent trigger{};
         EV_SET(&trigger, response_ready_event_id_, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
         (void)kevent(kqueue_descriptor_, &trigger, 1, nullptr, 0, nullptr);
+#else
+        if (wake_pipe_[1] < 0) return;
+        const char byte = 1;
+        ssize_t written = -1;
+        do {
+            written = write(wake_pipe_[1], &byte, 1);
+        } while (written == -1 && errno == EINTR);
 #endif
     }
+
+#if !defined(__APPLE__)
+    void close_wake_pipe() noexcept {
+        if (wake_pipe_[0] >= 0) {
+            close(wake_pipe_[0]);
+            wake_pipe_[0] = -1;
+        }
+        if (wake_pipe_[1] >= 0) {
+            close(wake_pipe_[1]);
+            wake_pipe_[1] = -1;
+        }
+    }
+
+    void drain_wake_pipe() noexcept {
+        if (wake_pipe_[0] < 0) return;
+        std::array<char, 64> discard{};
+        while (true) {
+            const ssize_t count = read(wake_pipe_[0], discard.data(), discard.size());
+            if (count > 0) continue;
+            if (count == -1 && errno == EINTR) continue;
+            break;
+        }
+    }
+#endif
 
     void enqueue_response_completion(
         const std::shared_ptr<client_connection>& connection,
@@ -461,25 +476,11 @@ private:
 
     static std::optional<std::size_t> request_work_memory_estimate(std::size_t body_size) noexcept {
         if (body_size == 0) return 0;
-        if (body_size > std::numeric_limits<std::size_t>::max() - (aegis_memory_chunk_size_ - 1)) {
+        if (body_size > std::numeric_limits<std::size_t>::max() / 2) {
             return std::nullopt;
         }
-        const std::size_t chunks =
-            (body_size + aegis_memory_chunk_size_ - 1) / aegis_memory_chunk_size_;
-        if (chunks > std::numeric_limits<std::size_t>::max() / aegis_memory_chunk_size_) {
-            return std::nullopt;
-        }
-        const std::size_t aegis_bytes = chunks * aegis_memory_chunk_size_;
-        if (aegis_bytes > std::numeric_limits<std::size_t>::max() / 2) {
-            return std::nullopt;
-        }
-        const std::size_t fixed_aegis_bytes = 2 * aegis_bytes;
-        if (body_size > (std::numeric_limits<std::size_t>::max() - fixed_aegis_bytes) / 2) {
-            return std::nullopt;
-        }
-        // Covers the parsed body, Aegis's chunk allocation and readback vector,
-        // and the restored body while those allocations briefly overlap.
-        return body_size * 2 + fixed_aegis_bytes;
+        // Covers the stored body copy and the restored body while they briefly overlap.
+        return body_size * 2;
     }
 
     static std::size_t response_memory_estimate() noexcept {
@@ -650,19 +651,22 @@ private:
     void dispatch_request(
         const std::shared_ptr<client_connection>& connection,
         HTTPRequest request) {
-        if (!ip_rate_limiter_.reserve(connection->ip_address)) {
+        const auto rate_reservation = ip_rate_limiter_.reserve_with_epoch(connection->ip_address);
+        if (!rate_reservation) {
             enqueue_immediate_response(connection,
                 httpresponse{
                     .statusCode = 429,
                     .statusReason = "Too Many Requests",
                     .headers = {
                         {"Content-Type", "text/plain; charset=utf-8"},
-                        {"Retry-After", "15"}
+                        {"Retry-After", std::to_string(ip_rate_limiter_.window_duration_value().count())}
                     },
-                    .body = "Too Many Requests"
+                    .body = "Too Many Requests",
+                    .suppressBody = request.method == "HEAD"
                 }, false);
             return;
         }
+        const std::uint64_t rate_epoch = rate_reservation->epoch;
 
         auto request_charge = request_work_memory_estimate(request.body.size());
         const bool encrypted_request = request.method == "POST" &&
@@ -677,20 +681,21 @@ private:
             }
         }
         if (!request_charge || !connection->memory_lease.try_reserve(*request_charge)) {
-            ip_rate_limiter_.release_reservation(connection->ip_address);
+            ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
             enqueue_immediate_response(connection,
                 httpresponse{
                     .statusCode = 503,
                     .statusReason = "Service Unavailable",
                     .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                    .body = "Memory budget exhausted"
+                    .body = "Memory budget exhausted",
+                    .suppressBody = request.method == "HEAD"
                 }, true);
             return;
         }
 
         if (!transition_to_keep_alive(connection)) {
             connection->memory_lease.release(*request_charge);
-            ip_rate_limiter_.release_reservation(connection->ip_address);
+            ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
             close_client(connection->descriptor);
             return;
         }
@@ -702,7 +707,7 @@ private:
 
         auto submission = request_task_pool_.Insert_Into_thread_pool(
             [this, connection, request = std::move(request), encrypted_request,
-             request_memory_charge = *request_charge]() mutable {
+             request_memory_charge = *request_charge, rate_epoch]() mutable {
                 httpresponse response;
                 std::optional<StreamedFileBody> response_file;
                 std::size_t response_memory_charge = 0;
@@ -716,36 +721,15 @@ private:
                             .statusCode = 503,
                             .statusReason = "Service Unavailable",
                             .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                            .body = "Memory budget exhausted"
+                            .body = "Memory budget exhausted",
+                            .suppressBody = request.method == "HEAD"
                         };
                     } else {
                         response_memory_charge = estimated_response_charge;
-                        AegisHttpRequestStorage request_body_storage;
-                        auto stored_body = request_body_storage.store(request.body);
-                        if (!stored_body) {
-                            response = httpresponse{
-                                .statusCode = 500,
-                                .statusReason = "Internal Server Error",
-                                .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                                .body = "Request storage failed"
-                            };
-                        } else {
-                            auto restored_body = request_body_storage.retrieve();
-                            if (!restored_body) {
-                                response = httpresponse{
-                                    .statusCode = 500,
-                                    .statusReason = "Internal Server Error",
-                                    .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                                    .body = "Request storage failed"
-                                };
-                            } else {
-                                request.body = std::move(*restored_body);
-                                ApplicationResponse application_response =
-                                    application_handler_.handle(request);
-                                response = std::move(application_response.response);
-                                response_file = std::move(application_response.file);
-                            }
-                        }
+                        ApplicationResponse application_response =
+                            application_handler_.handle(request);
+                        response = std::move(application_response.response);
+                        response_file = std::move(application_response.file);
                     }
                 } catch (...) {
                     response_file.reset();
@@ -763,7 +747,7 @@ private:
 
                 connection->memory_lease.release(request_memory_charge);
                 if (!IPRateLimiter::is_success_status(response.statusCode)) {
-                    ip_rate_limiter_.release_reservation(connection->ip_address);
+                    ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
                 }
                 enqueue_response_completion(
                     connection, std::move(response), response_memory_charge,
@@ -772,7 +756,7 @@ private:
 
         if (!submission) {
             connection->memory_lease.release(*request_charge);
-            ip_rate_limiter_.release_reservation(connection->ip_address);
+            ip_rate_limiter_.release_reservation(connection->ip_address, rate_epoch);
             connection->close_after_response = true;
             enqueue_response_completion(connection, httpresponse{
                 .statusCode = 503,
@@ -785,14 +769,80 @@ private:
         client_request_tasks_.push_back(*submission);
     }
 
+    static std::optional<std::size_t> peek_content_length_total(
+        std::span<const std::uint8_t> buf, std::size_t hdr_end) noexcept {
+        std::string_view headers(
+            reinterpret_cast<const char*>(buf.data()), hdr_end);
+        std::size_t pos = headers.find("\r\n");
+        if (pos == std::string_view::npos) return std::nullopt;
+        pos += 2;
+        std::optional<std::size_t> content_length;
+        while (pos < hdr_end) {
+            const std::size_t line_end = headers.find("\r\n", pos);
+            if (line_end == std::string_view::npos || line_end == pos) break;
+            const std::string_view line = headers.substr(pos, line_end - pos);
+            pos = line_end + 2;
+            const std::size_t colon = line.find(':');
+            if (colon == std::string_view::npos) continue;
+            const std::string_view name = line.substr(0, colon);
+            auto iequals = [](std::string_view a, std::string_view b) noexcept -> bool {
+                if (a.size() != b.size()) return false;
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    if (std::tolower(static_cast<unsigned char>(a[i])) != b[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (iequals(name, "transfer-encoding")) {
+                return std::nullopt;
+            }
+            if (!iequals(name, "content-length")) continue;
+            if (content_length.has_value()) return std::nullopt;
+            std::string_view val = line.substr(colon + 1);
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+            std::size_t len = 0;
+            const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), len);
+            if (ec != std::errc{} || ptr != val.data() + val.size()) return std::nullopt;
+            if (len > std::numeric_limits<std::size_t>::max() - hdr_end) return std::nullopt;
+            content_length = hdr_end + len;
+        }
+        return content_length.value_or(hdr_end);
+    }
+
     void process_buffered_request(
         const std::shared_ptr<client_connection>& connection,
         bool peer_closed) {
         if (connection->request_in_flight || !connection->response_bytes.empty()) return;
         if (connection->request_bytes.empty()) {
             connection->request_read_started.reset();
+            connection->scanned_for_header_end = 0;
+            connection->header_end.reset();
+            connection->expected_request_bytes.reset();
             if (peer_closed) close_client(connection->descriptor);
             return;
+        }
+
+        // Incremental header-end + Content-Length fast path avoids O(N^2) re-parsing.
+        if (!peer_closed) {
+            if (!connection->header_end) {
+                connection->header_end = HTTPParser::find_header_end(
+                    connection->request_bytes, connection->scanned_for_header_end);
+                connection->scanned_for_header_end = connection->request_bytes.size();
+                if (!connection->header_end) {
+                    if (connection->request_bytes.size() <= HTTPParser::default_maximum_header_size) {
+                        return;
+                    }
+                } else {
+                    connection->expected_request_bytes = peek_content_length_total(
+                        connection->request_bytes, *connection->header_end);
+                }
+            }
+            if (connection->header_end && connection->expected_request_bytes &&
+                connection->request_bytes.size() < *connection->expected_request_bytes) {
+                return;
+            }
         }
 
         const std::size_t parser_work_charge = connection->request_bytes.size();
@@ -800,12 +850,15 @@ private:
             close_client(connection->descriptor);
             return;
         }
-        HTTPParser parser(connection->request_bytes);
+        HTTPParser parser(std::span<const std::uint8_t>(connection->request_bytes));
         auto parsed_request = parser.parse();
         if (!parsed_request) {
             connection->memory_lease.release(parser_work_charge);
             if (parsed_request.error() == HTTPParserError::UnexpectedEOF && !peer_closed) return;
             connection->request_read_started.reset();
+            connection->scanned_for_header_end = 0;
+            connection->header_end.reset();
+            connection->expected_request_bytes.reset();
 
             httpSerializer serializer;
             const auto [status_code, reason] = serializer.findTextWithCode(parsed_request.error());
@@ -821,7 +874,9 @@ private:
 
         const std::size_t consumed_bytes = parser.bytesConsumed();
         connection->request_read_started.reset();
-        dispatch_request(connection, std::move(*parsed_request));
+        connection->scanned_for_header_end = 0;
+        connection->header_end.reset();
+        connection->expected_request_bytes.reset();
         connection->memory_lease.release(parser_work_charge);
         connection->request_bytes.erase(
             connection->request_bytes.begin(),
@@ -831,6 +886,7 @@ private:
             connection->memory_lease.release(connection->request_buffer_charge);
             connection->request_buffer_charge = 0;
         }
+        dispatch_request(connection, std::move(*parsed_request));
     }
 
     bool append_request_data(
@@ -852,6 +908,9 @@ private:
             const std::size_t actual_growth = connection->request_bytes.capacity() - old_capacity;
             if (actual_growth > reserved_bytes &&
                 !connection->memory_lease.try_reserve(actual_growth - reserved_bytes)) {
+                std::vector<std::uint8_t>().swap(connection->request_bytes);
+                connection->memory_lease.release(reserved_bytes + connection->request_buffer_charge);
+                connection->request_buffer_charge = 0;
                 return false;
             }
             if (actual_growth < reserved_bytes) {
@@ -872,11 +931,16 @@ private:
     void handle_plain_client_read(const std::shared_ptr<client_connection>& connection, bool peer_closed) {
         std::array<std::uint8_t, 8192> read_buffer{};
         while (true) {
+            if (connection->close_after_response) return;
             const ssize_t bytes_read = recv(
                 connection->descriptor, read_buffer.data(), read_buffer.size(), 0);
             if (bytes_read > 0) {
                 const std::size_t incoming_size = static_cast<std::size_t>(bytes_read);
                 if (incoming_size > maximum_request_size_ - connection->request_bytes.size()) {
+                    if (connection->request_in_flight || connection->close_after_response) {
+                        connection->close_after_response = true;
+                        return;
+                    }
                     enqueue_immediate_response(connection,
                         httpresponse{
                             .statusCode = 413,
@@ -895,7 +959,11 @@ private:
                     return;
                 }
                 connection->last_activity = std::chrono::steady_clock::now();
-                if (!connection->request_in_flight) process_buffered_request(connection, false);
+                if (!connection->request_in_flight) {
+                    process_buffered_request(connection, false);
+                    if (!clients_.contains(connection->descriptor)) return;
+                }
+                if (connection->close_after_response) return;
                 continue;
             }
             if (bytes_read == 0) {
@@ -921,12 +989,17 @@ private:
     void handle_tls_client_read(const std::shared_ptr<client_connection>& connection, bool peer_closed) {
         std::array<std::uint8_t, 8192> read_buffer{};
         while (true) {
+            if (connection->close_after_response) return;
             std::size_t bytes_read = 0;
             ERR_clear_error();
             const int result = SSL_read_ex(
                 connection->ssl_session, read_buffer.data(), read_buffer.size(), &bytes_read);
             if (result == 1 && bytes_read > 0) {
                 if (bytes_read > maximum_request_size_ - connection->request_bytes.size()) {
+                    if (connection->request_in_flight || connection->close_after_response) {
+                        connection->close_after_response = true;
+                        return;
+                    }
                     enqueue_immediate_response(connection,
                         httpresponse{
                             .statusCode = 413,
@@ -945,8 +1018,11 @@ private:
                     return;
                 }
                 connection->last_activity = std::chrono::steady_clock::now();
-                if (!connection->request_in_flight) process_buffered_request(connection, false);
-                if (SSL_pending(connection->ssl_session) > 0) continue;
+                if (!connection->request_in_flight) {
+                    process_buffered_request(connection, false);
+                    if (!clients_.contains(connection->descriptor)) return;
+                }
+                if (connection->close_after_response) return;
                 continue;
             }
 
@@ -1029,7 +1105,8 @@ private:
                 connection->response_file->descriptor(),
                 connection->response_bytes.data(),
                 chunk_size,
-                static_cast<off_t>(connection->response_file_offset));
+                static_cast<off_t>(
+                    connection->response_file->offset() + connection->response_file_offset));
         } while (bytes_read == -1 && errno == EINTR);
 
         if (bytes_read <= 0) return false;
@@ -1040,6 +1117,8 @@ private:
     }
 
     void handle_client_write(const std::shared_ptr<client_connection>& connection) {
+        constexpr std::size_t max_chunks_per_event = 8;
+        std::size_t chunks_loaded = 0;
         while (true) {
             if (connection->response_offset >= connection->response_bytes.size()) {
                 if (connection->response_file &&
@@ -1048,7 +1127,15 @@ private:
                         close_client(connection->descriptor);
                         return;
                     }
-                    return;
+                    ++chunks_loaded;
+                    if (chunks_loaded > max_chunks_per_event) {
+                        connection->tls_write_wants_read = false;
+                        if (!set_client_write_interest(connection, true)) {
+                            close_client(connection->descriptor);
+                        }
+                        return;
+                    }
+                    continue;
                 }
                 finish_response_write(connection);
                 return;
@@ -1259,7 +1346,11 @@ public:
         close_unclaimed_clients();
         if (listener_socket_ >= 0) close(listener_socket_);
         if (tls_listener_socket_ >= 0) close(tls_listener_socket_);
+#if defined(__APPLE__)
         if (kqueue_descriptor_ >= 0) close(kqueue_descriptor_);
+#else
+        close_wake_pipe();
+#endif
         if (tls_context_ != nullptr) SSL_CTX_free(tls_context_);
     }
 
@@ -1379,6 +1470,41 @@ public:
             }
             return std::unexpected<std::string>(registration.error());
         }
+#else
+        if (pipe(wake_pipe_) == -1) {
+            const std::string error = last_socket_error("pipe");
+            close(listener_socket_);
+            listener_socket_ = -1;
+            if (tls_listener_socket_ >= 0) {
+                close(tls_listener_socket_);
+                tls_listener_socket_ = -1;
+            }
+            if (tls_context_ != nullptr) {
+                SSL_CTX_free(tls_context_);
+                tls_context_ = nullptr;
+            }
+            return std::unexpected<std::string>(error);
+        }
+        for (int i = 0; i < 2; ++i) {
+            const int flags = fcntl(wake_pipe_[i], F_GETFL, 0);
+            const int fd_flags = fcntl(wake_pipe_[i], F_GETFD, 0);
+            if (flags == -1 || fcntl(wake_pipe_[i], F_SETFL, flags | O_NONBLOCK) == -1 ||
+                fd_flags == -1 || fcntl(wake_pipe_[i], F_SETFD, fd_flags | FD_CLOEXEC) == -1) {
+                const std::string error = last_socket_error("fcntl wake pipe");
+                close_wake_pipe();
+                close(listener_socket_);
+                listener_socket_ = -1;
+                if (tls_listener_socket_ >= 0) {
+                    close(tls_listener_socket_);
+                    tls_listener_socket_ = -1;
+                }
+                if (tls_context_ != nullptr) {
+                    SSL_CTX_free(tls_context_);
+                    tls_context_ = nullptr;
+                }
+                return std::unexpected<std::string>(error);
+            }
+        }
 #endif
 
         started_ = true;
@@ -1392,6 +1518,7 @@ public:
 
         std::string run_error;
         while (!stop_requested_.load()) {
+#if defined(__APPLE__)
             timespec timeout{0, 100'000'000};
             const int event_count = kevent(
                 kqueue_descriptor_, nullptr, 0, events_.data(), static_cast<int>(events_.size()), &timeout);
@@ -1427,6 +1554,69 @@ public:
                     handle_client_event(descriptor, event.filter, (event.flags & EV_EOF) != 0);
                 }
             }
+#else
+            std::vector<pollfd> poll_fds;
+            poll_fds.reserve(clients_.size() + 3);
+            poll_fds.push_back(pollfd{wake_pipe_[0], POLLIN, 0});
+            poll_fds.push_back(pollfd{listener_socket_, POLLIN, 0});
+            if (tls_listener_socket_ >= 0) {
+                poll_fds.push_back(pollfd{tls_listener_socket_, POLLIN, 0});
+            }
+            for (const auto& [descriptor, connection] : clients_) {
+                short events = POLLIN;
+                if (connection->write_interest) events |= POLLOUT;
+                poll_fds.push_back(pollfd{descriptor, events, 0});
+            }
+
+            const int event_count = poll(poll_fds.data(), static_cast<nfds_t>(poll_fds.size()), 100);
+            if (event_count == -1) {
+                if (errno == EINTR) continue;
+                run_error = last_socket_error("poll wait");
+                break;
+            }
+
+            if (event_count > 0) {
+                for (const pollfd& pfd : poll_fds) {
+                    if (pfd.revents == 0) continue;
+
+                    if (pfd.fd == wake_pipe_[0]) {
+                        drain_wake_pipe();
+                        drain_response_completions();
+                        continue;
+                    }
+                    if (pfd.fd == listener_socket_) {
+                        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                            run_error = "poll listener event failed";
+                            stop_requested_.store(true);
+                        } else if ((pfd.revents & POLLIN) != 0) {
+                            accept_ready_clients(listener_socket_, false);
+                        }
+                        continue;
+                    }
+                    if (tls_listener_socket_ >= 0 && pfd.fd == tls_listener_socket_) {
+                        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+                            run_error = "poll TLS listener event failed";
+                            stop_requested_.store(true);
+                        } else if ((pfd.revents & POLLIN) != 0) {
+                            accept_ready_clients(tls_listener_socket_, true);
+                        }
+                        continue;
+                    }
+
+                    if ((pfd.revents & POLLNVAL) != 0) {
+                        close_client(pfd.fd);
+                        continue;
+                    }
+                    const bool peer_closed = (pfd.revents & (POLLHUP | POLLERR)) != 0;
+                    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+                        handle_client_event(pfd.fd, read_filter_, peer_closed);
+                    }
+                    if ((pfd.revents & POLLOUT) != 0 && clients_.contains(pfd.fd)) {
+                        handle_client_event(pfd.fd, write_filter_, peer_closed);
+                    }
+                }
+            }
+#endif
             drain_response_completions();
             expire_idle_clients();
             reap_finished_client_tasks(false);
@@ -1448,6 +1638,7 @@ public:
 
     void stop() noexcept {
         stop_requested_.store(true);
+        trigger_response_ready_event();
     }
 
     int port() const noexcept {

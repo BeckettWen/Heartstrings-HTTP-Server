@@ -113,10 +113,11 @@ TEST(IPRateLimiter, capsTrackedIpTableAndValidatesWindowDuration) {
 
     EXPECT_TRUE(limiter.reserve("192.0.2.1"));
     EXPECT_TRUE(limiter.reserve("192.0.2.2"));
-    // Table is full; a 3rd distinct IP is rejected until the window expires.
-    EXPECT_FALSE(limiter.reserve("192.0.2.3"));
-    // Existing tracked IPs can still use their remaining quota.
-    EXPECT_TRUE(limiter.reserve("192.0.2.1"));
+    // Table is capped via LRU eviction so a 3rd distinct IP is still allowed without lockout.
+    EXPECT_TRUE(limiter.reserve("192.0.2.3"));
+    EXPECT_EQ(limiter.tracked_ip_count(), 2U);
+    // Existing tracked IP can still use its remaining quota.
+    EXPECT_TRUE(limiter.reserve("192.0.2.2"));
 }
 
 TEST(AccessLogger, inMemoryRingBufferEvictsOldestEntriesOnOverflow) {
@@ -164,6 +165,7 @@ TEST(AccessLogger, onDiskModeAppendsJsonEntries) {
         .latency_ms = 1.25,
         .user_agent = "test-agent"
     });
+    logger.flush();
 
     std::ifstream in(path);
     std::string line;

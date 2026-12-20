@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -149,6 +150,8 @@ public:
 class AccessLogger {
 private:
     mutable std::mutex mutex_;
+    std::atomic<AccessLogMode> mode_atomic_{AccessLogMode::Off};
+    std::atomic<AccessLogFormat> format_atomic_{AccessLogFormat::Text};
     AccessLogMode mode_ = AccessLogMode::Off;
     AccessLogFormat format_ = AccessLogFormat::Text;
     std::unique_ptr<InMemoryLogRing> ring_;
@@ -195,11 +198,35 @@ private:
         return out;
     }
 
-    std::string format_entry(const AccessLogEntry& entry) const {
+    static std::string text_escape(std::string_view input) {
+        std::string out;
+        out.reserve(input.size() + 4);
+        for (const unsigned char ch : input) {
+            switch (ch) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (ch < 0x20 || ch == 0x7f) {
+                        char esc[8]{};
+                        std::snprintf(esc, sizeof(esc), "\\x%02x", ch);
+                        out += esc;
+                    } else {
+                        out.push_back(static_cast<char>(ch));
+                    }
+                    break;
+            }
+        }
+        return out;
+    }
+
+    static std::string format_entry(const AccessLogEntry& entry, AccessLogFormat format) {
         const std::string ts = utc_iso8601_now();
         std::ostringstream oss;
         oss << std::fixed << std::setprecision(2);
-        if (format_ == AccessLogFormat::Json) {
+        if (format == AccessLogFormat::Json) {
             oss << "{\"time\":\"" << ts
                 << "\",\"ip\":\"" << json_escape(entry.client_ip)
                 << "\",\"method\":\"" << json_escape(entry.method)
@@ -211,78 +238,95 @@ private:
                 << ",\"user_agent\":\"" << json_escape(entry.user_agent)
                 << "\"}";
         } else {
-            oss << ts << " " << entry.client_ip
-                << " \"" << entry.method << " " << entry.target << " " << entry.http_version << "\" "
+            oss << ts << " " << text_escape(entry.client_ip)
+                << " \"" << text_escape(entry.method) << " " << text_escape(entry.target)
+                << " " << text_escape(entry.http_version) << "\" "
                 << entry.status_code << " " << entry.bytes_sent << " "
-                << entry.latency_ms << "ms \"" << entry.user_agent << "\"";
+                << entry.latency_ms << "ms \"" << text_escape(entry.user_agent) << "\"";
         }
         return oss.str();
     }
 
 public:
+    ~AccessLogger() {
+        flush();
+    }
+
     std::expected<void, std::string> configure(
         AccessLogMode mode,
         AccessLogFormat format = AccessLogFormat::Text,
         std::size_t memory_bytes = InMemoryLogRing::default_capacity_bytes,
         std::filesystem::path file_path = {}) {
-        std::lock_guard lock(mutex_);
-        if (file_stream_.is_open()) {
-            file_stream_.flush();
-            file_stream_.close();
-        }
-        ring_.reset();
-        file_path_.clear();
-        format_ = format;
-
-        if (mode == AccessLogMode::Off) {
-            mode_ = AccessLogMode::Off;
-            return {};
-        }
+        // Validate and prepare new resources BEFORE mutating active state.
+        std::unique_ptr<InMemoryLogRing> new_ring;
+        std::ofstream new_stream;
+        std::filesystem::path new_path;
 
         if (mode == AccessLogMode::InMemory) {
             if (memory_bytes < sizeof(std::uint32_t) + 16) {
                 return std::unexpected<std::string>(
                     "access_log_memory_bytes must be at least 20 bytes");
             }
-            ring_ = std::make_unique<InMemoryLogRing>(memory_bytes);
-            mode_ = AccessLogMode::InMemory;
-            return {};
+            new_ring = std::make_unique<InMemoryLogRing>(memory_bytes);
+        } else if (mode == AccessLogMode::OnDisk) {
+            if (file_path.empty()) {
+                return std::unexpected<std::string>(
+                    "On-disk access log requires a file path");
+            }
+            std::error_code ec;
+            if (file_path.has_parent_path() && !file_path.parent_path().empty()) {
+                std::filesystem::create_directories(file_path.parent_path(), ec);
+            }
+            new_stream.open(file_path, std::ios::out | std::ios::app);
+            if (!new_stream.is_open()) {
+                return std::unexpected<std::string>(
+                    "Could not open access log file: " + file_path.string());
+            }
+            new_path = std::move(file_path);
         }
 
-        if (file_path.empty()) {
-            return std::unexpected<std::string>(
-                "On-disk access log requires a file path");
+        std::lock_guard lock(mutex_);
+        if (file_stream_.is_open()) {
+            file_stream_.flush();
+            file_stream_.close();
         }
-        std::error_code ec;
-        if (file_path.has_parent_path() && !file_path.parent_path().empty()) {
-            std::filesystem::create_directories(file_path.parent_path(), ec);
-        }
-        file_stream_.open(file_path, std::ios::out | std::ios::app);
-        if (!file_stream_.is_open()) {
-            return std::unexpected<std::string>(
-                "Could not open access log file: " + file_path.string());
-        }
-        file_path_ = std::move(file_path);
-        mode_ = AccessLogMode::OnDisk;
+        ring_ = std::move(new_ring);
+        file_stream_ = std::move(new_stream);
+        file_path_ = std::move(new_path);
+        format_ = format;
+        mode_ = mode;
+        format_atomic_.store(format, std::memory_order_release);
+        mode_atomic_.store(mode, std::memory_order_release);
         return {};
     }
 
     void record(const AccessLogEntry& entry) {
+        const AccessLogMode fast_mode = mode_atomic_.load(std::memory_order_acquire);
+        if (fast_mode == AccessLogMode::Off) return;
+
+        const AccessLogFormat fast_format = format_atomic_.load(std::memory_order_acquire);
+        const std::string line = format_entry(entry, fast_format);
+
         std::lock_guard lock(mutex_);
         if (mode_ == AccessLogMode::Off) return;
-
-        const std::string line = format_entry(entry);
+        const std::string& final_line =
+            (format_ == fast_format) ? line : format_entry(entry, format_);
         if (mode_ == AccessLogMode::InMemory && ring_) {
-            ring_->push(line);
+            ring_->push(final_line);
         } else if (mode_ == AccessLogMode::OnDisk && file_stream_.is_open()) {
-            file_stream_ << line << '\n';
+            file_stream_ << final_line << '\n';
+        }
+    }
+
+    void flush() {
+        std::lock_guard lock(mutex_);
+        if (file_stream_.is_open()) {
             file_stream_.flush();
         }
     }
 
     AccessLogMode mode() const {
-        std::lock_guard lock(mutex_);
-        return mode_;
+        return mode_atomic_.load(std::memory_order_acquire);
     }
 
     std::vector<std::string> snapshot_in_memory() const {

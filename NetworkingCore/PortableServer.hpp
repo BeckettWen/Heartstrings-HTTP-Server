@@ -7,12 +7,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <iomanip>
+#include <iostream>
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -35,6 +39,7 @@
 #include "../Http_Handling/HttpParser.hpp"
 #include "../Http_Handling/HttpSerializer.h"
 #include "../Subsystems/AccessLogger.hpp"
+#include "../Subsystems/ConnectionPatternGuard.hpp"
 #include "../Subsystems/IPRateLimiter.hpp"
 #include "ApplicationHandler.hpp"
 #include "ConnectionMemoryBudget.hpp"
@@ -58,6 +63,13 @@ private:
     static constexpr auto default_tls_handshake_timeout_ = std::chrono::seconds(10);
     static constexpr auto default_shutdown_timeout_ = std::chrono::seconds(5);
     static constexpr auto keep_alive_idle_timeout_ = std::chrono::seconds(30);
+
+    struct RequestTiming {
+        float header_read_ms = 0.0f;
+        float body_read_ms = 0.0f;
+        std::size_t raw_bytes_received = 0;
+        bool is_keepalive_reuse = false;
+    };
 
     struct ClientWorker {
         std::shared_ptr<std::atomic<bool>> finished;
@@ -85,6 +97,7 @@ private:
     ApplicationHandler application_handler_;
     IPRateLimiter ip_rate_limiter_;
     Heartstrings::AccessLogger access_logger_;
+    Heartstrings::ConnectionPatternGuard pattern_guard_;
     bool security_headers_enabled_ = true;
     bool hsts_enabled_ = false;
     std::uint64_t hsts_max_age_ = 31536000;
@@ -94,6 +107,8 @@ private:
     std::atomic<std::uint64_t> total_requests_ = 0;
     std::atomic<std::uint64_t> total_bytes_sent_ = 0;
     std::atomic<std::uint64_t> total_rate_limited_ = 0;
+    std::atomic<std::uint64_t> total_pattern_flagged_ = 0;
+    std::atomic<std::uint64_t> total_pattern_dropped_ = 0;
     std::atomic<std::uint64_t> status_2xx_ = 0;
     std::atomic<std::uint64_t> status_3xx_ = 0;
     std::atomic<std::uint64_t> status_4xx_ = 0;
@@ -106,6 +121,47 @@ private:
     static std::string socket_error(std::string_view operation) {
         return std::string(operation) + ": " +
             std::error_code(errno, std::generic_category()).message();
+    }
+
+    static std::string sanitize_console_token(std::string_view value, std::size_t max_len = 200) {
+        std::string out;
+        out.reserve(std::min(value.size(), max_len) + 3);
+        const std::size_t limit = std::min(value.size(), max_len);
+        for (std::size_t i = 0; i < limit; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(value[i]);
+            if (ch < 0x20 || ch == 0x7f) {
+                out.push_back('?');
+            } else {
+                out.push_back(static_cast<char>(ch));
+            }
+        }
+        if (value.size() > max_len) {
+            out += "...";
+        }
+        return out;
+    }
+
+    void emit_shadow_pattern_warning(
+        std::string_view client_ip,
+        const Heartstrings::PatternEvalResult& eval,
+        std::string_view detail) const {
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t now_t = std::chrono::system_clock::to_time_t(now);
+        std::tm utc_tm{};
+        gmtime_r(&now_t, &utc_tm);
+
+        std::ostringstream oss;
+        oss << '[' << std::put_time(&utc_tm, "%Y-%m-%dT%H:%M:%SZ") << "] "
+            << "[WARN] [PatternDetection:shadow] Suspicious connection from "
+            << sanitize_console_token(client_ip, 64)
+            << " (score=" << std::fixed << std::setprecision(4) << eval.score
+            << ", threshold=" << std::fixed << std::setprecision(4) << pattern_guard_.threshold()
+            << ", events=" << eval.event_count
+            << ", " << detail << ')';
+
+        static std::mutex console_warn_mutex;
+        std::lock_guard lock(console_warn_mutex);
+        std::cerr << oss.str() << '\n' << std::flush;
     }
 
     static std::string normalize_ip_address(std::string_view raw) {
@@ -256,6 +312,11 @@ private:
                 SSL_CTX_free(context);
                 return std::unexpected<std::string>("Could not load client CA file");
             }
+            STACK_OF(X509_NAME)* ca_list = SSL_load_client_CA_file(
+                configuration.client_ca_file.c_str());
+            if (ca_list != nullptr) {
+                SSL_CTX_set_client_CA_list(context, ca_list);
+            }
             SSL_CTX_set_verify(
                 context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
         }
@@ -304,9 +365,25 @@ private:
         }
     }
 
-    static ssize_t read_client(int descriptor, SSL* session, void* buffer, std::size_t size) {
+    enum class IoWaitDirection { None, Read, Write };
+
+    ssize_t read_client(
+        int descriptor,
+        SSL* session,
+        void* buffer,
+        std::size_t size,
+        std::optional<std::chrono::steady_clock::time_point> deadline,
+        bool abort_on_stop = true) const {
         if (session == nullptr) return recv(descriptor, buffer, size, 0);
         while (true) {
+            if (abort_on_stop && stop_requested_.load()) {
+                errno = EAGAIN;
+                return -1;
+            }
+            if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+                errno = EAGAIN;
+                return -1;
+            }
             const int result = SSL_read(
                 session, buffer, static_cast<int>(std::min<std::size_t>(size, INT32_MAX)));
             if (result > 0) return result;
@@ -314,8 +391,19 @@ private:
             if (ssl_error == SSL_ERROR_ZERO_RETURN) return 0;
             if (ssl_error == SSL_ERROR_SYSCALL && errno == EINTR) return -1;
             if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE) {
+                int wait_ms = 250;
+                if (deadline) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= *deadline) {
+                        errno = EAGAIN;
+                        return -1;
+                    }
+                    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        *deadline - now).count();
+                    wait_ms = static_cast<int>(std::clamp<long long>(rem, 1, 250));
+                }
                 const short events = ssl_error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-                if (wait_for_socket(descriptor, events, 1000)) continue;
+                if (wait_for_socket(descriptor, events, wait_ms)) continue;
                 errno = EAGAIN;
                 return -1;
             }
@@ -327,50 +415,72 @@ private:
     }
 
     static ssize_t write_client(
-        int descriptor, SSL* session, const void* buffer, std::size_t size) {
+        int descriptor,
+        SSL* session,
+        const void* buffer,
+        std::size_t size,
+        IoWaitDirection& wait_dir) {
+        wait_dir = IoWaitDirection::None;
         if (session == nullptr) {
 #if defined(MSG_NOSIGNAL)
-            return send(descriptor, buffer, size, MSG_NOSIGNAL);
+            const ssize_t n = send(descriptor, buffer, size, MSG_NOSIGNAL);
 #else
-            return send(descriptor, buffer, size, 0);
+            const ssize_t n = send(descriptor, buffer, size, 0);
 #endif
+            if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                wait_dir = IoWaitDirection::Write;
+            }
+            return n;
         }
-        while (true) {
-            const int result = SSL_write(
-                session, buffer, static_cast<int>(std::min<std::size_t>(size, INT32_MAX)));
-            if (result > 0) return result;
-            const int ssl_error = SSL_get_error(session, result);
-            if (ssl_error == SSL_ERROR_ZERO_RETURN) {
-                errno = EPIPE;
-                return -1;
-            }
-            if (ssl_error == SSL_ERROR_SYSCALL && errno == EINTR) return -1;
-            if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE) {
-                const short events = ssl_error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
-                if (wait_for_socket(descriptor, events, 1000)) continue;
-                errno = EAGAIN;
-                return -1;
-            }
-            if (ssl_error != SSL_ERROR_SYSCALL || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-                errno = EIO;
-            }
+        const int result = SSL_write(
+            session, buffer, static_cast<int>(std::min<std::size_t>(size, INT32_MAX)));
+        if (result > 0) return result;
+        const int ssl_error = SSL_get_error(session, result);
+        if (ssl_error == SSL_ERROR_ZERO_RETURN) {
+            errno = EPIPE;
             return -1;
         }
+        if (ssl_error == SSL_ERROR_SYSCALL && errno == EINTR) return -1;
+        if (ssl_error == SSL_ERROR_WANT_READ) {
+            wait_dir = IoWaitDirection::Read;
+            errno = EAGAIN;
+            return -1;
+        }
+        if (ssl_error == SSL_ERROR_WANT_WRITE) {
+            wait_dir = IoWaitDirection::Write;
+            errno = EAGAIN;
+            return -1;
+        }
+        if (ssl_error != SSL_ERROR_SYSCALL || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            errno = EIO;
+        } else {
+            wait_dir = IoWaitDirection::Write;
+        }
+        return -1;
     }
 
-    static bool send_all(int descriptor, SSL* session, const void* data, std::size_t size) {
+    bool send_all(int descriptor, SSL* session, const void* data, std::size_t size) const {
         const auto* bytes = static_cast<const std::uint8_t*>(data);
         std::size_t offset = 0;
+        const auto write_deadline = std::chrono::steady_clock::now() +
+            std::max(request_read_timeout_, std::chrono::milliseconds(30000));
         while (offset < size) {
+            IoWaitDirection wait_dir = IoWaitDirection::None;
             const ssize_t written = write_client(
-                descriptor, session, bytes + offset, size - offset);
+                descriptor, session, bytes + offset, size - offset, wait_dir);
             if (written > 0) {
                 offset += static_cast<std::size_t>(written);
                 continue;
             }
             if (written == -1 && errno == EINTR) continue;
-            if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-                wait_for_socket(descriptor, POLLOUT, 1000)) {
+            if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= write_deadline) return false;
+                const auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    write_deadline - now).count();
+                const int wait_ms = static_cast<int>(std::clamp<long long>(remaining_ms, 1, 500));
+                const short events = wait_dir == IoWaitDirection::Read ? POLLIN : POLLOUT;
+                (void)wait_for_socket(descriptor, events, wait_ms);
                 continue;
             }
             return false;
@@ -389,20 +499,95 @@ private:
         };
     }
 
+    static bool is_valid_redirect_host(std::string_view host) noexcept {
+        if (host.empty() || host.size() > 255) return false;
+        if (host.front() == '[') {
+            if (host.back() != ']' || host.size() < 3) return false;
+            for (std::size_t i = 1; i + 1 < host.size(); ++i) {
+                const char ch = host[i];
+                const bool valid =
+                    (ch >= '0' && ch <= '9') ||
+                    (ch >= 'a' && ch <= 'f') ||
+                    (ch >= 'A' && ch <= 'F') ||
+                    ch == ':' || ch == '.';
+                if (!valid) return false;
+            }
+            return true;
+        }
+        for (const char ch : host) {
+            const auto byte = static_cast<unsigned char>(ch);
+            const bool valid =
+                (byte >= '0' && byte <= '9') ||
+                (byte >= 'A' && byte <= 'Z') ||
+                (byte >= 'a' && byte <= 'z') ||
+                ch == '-' || ch == '.';
+            if (!valid) return false;
+        }
+        return true;
+    }
+
+    std::optional<std::string> resolve_forwarded_ip(std::string_view xff_value) const {
+        // Walk right-to-left: skip trusted proxies and return the first untrusted hop.
+        std::string_view remaining(xff_value);
+        while (!remaining.empty()) {
+            const std::size_t comma = remaining.rfind(',');
+            const std::string_view token = (comma == std::string_view::npos)
+                ? remaining
+                : remaining.substr(comma + 1);
+            const std::string candidate = normalize_ip_address(token);
+            if (!candidate.empty() && !trusted_proxies_.contains(candidate)) {
+                return candidate;
+            }
+            if (comma == std::string_view::npos) break;
+            remaining = remaining.substr(0, comma);
+        }
+        return std::nullopt;
+    }
+
     std::string effective_client_ip(
         const std::string& peer_ip, const HTTPRequest& request) const {
         if (trusted_proxies_.contains(peer_ip)) {
             if (const auto xff = request.headers.find("x-forwarded-for");
                 xff != request.headers.end()) {
-                const std::size_t comma = xff->second.find(',');
-                const std::string_view first = (comma == std::string::npos)
-                    ? std::string_view(xff->second)
-                    : std::string_view(xff->second).substr(0, comma);
-                const std::string candidate = normalize_ip_address(first);
-                if (!candidate.empty()) return candidate;
+                if (auto resolved = resolve_forwarded_ip(xff->second)) {
+                    return *resolved;
+                }
             }
         }
         return peer_ip;
+    }
+
+    std::optional<std::string> effective_client_ip_from_raw(
+        const std::string& peer_ip, std::span<const std::uint8_t> raw_bytes) const {
+        if (!trusted_proxies_.contains(peer_ip)) {
+            return peer_ip;
+        }
+        const std::size_t scan_limit = std::min(
+            raw_bytes.size(), HTTPParser::default_maximum_header_size);
+        const std::string_view text(
+            reinterpret_cast<const char*>(raw_bytes.data()), scan_limit);
+        std::size_t pos = text.find('\n');
+        if (pos == std::string_view::npos) return std::nullopt;
+        ++pos;
+        std::string combined_xff;
+        while (pos < text.size()) {
+            const std::size_t nl = text.find('\n', pos);
+            std::string_view line = (nl == std::string_view::npos)
+                ? text.substr(pos)
+                : text.substr(pos, nl - pos);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (line.empty()) break;
+            const std::size_t colon = line.find(':');
+            if (colon != std::string_view::npos &&
+                string_utils::to_lower(line.substr(0, colon)) == "x-forwarded-for") {
+                if (!combined_xff.empty()) combined_xff += ", ";
+                combined_xff += line.substr(colon + 1);
+            }
+            if (nl == std::string_view::npos) break;
+            pos = nl + 1;
+        }
+        if (combined_xff.empty()) return std::nullopt;
+        return resolve_forwarded_ip(combined_xff);
     }
 
     void apply_security_headers(httpresponse& response, bool use_tls) const {
@@ -460,6 +645,10 @@ private:
             << "heartstrings_bytes_sent_total " << total_bytes_sent_.load(std::memory_order_relaxed) << "\n"
             << "# TYPE heartstrings_rate_limited_total counter\n"
             << "heartstrings_rate_limited_total " << total_rate_limited_.load(std::memory_order_relaxed) << "\n"
+            << "# TYPE heartstrings_pattern_flagged_total counter\n"
+            << "heartstrings_pattern_flagged_total " << total_pattern_flagged_.load(std::memory_order_relaxed) << "\n"
+            << "# TYPE heartstrings_pattern_dropped_total counter\n"
+            << "heartstrings_pattern_dropped_total " << total_pattern_dropped_.load(std::memory_order_relaxed) << "\n"
             << "# TYPE heartstrings_responses_total counter\n"
             << "heartstrings_responses_total{class=\"2xx\"} " << status_2xx_.load(std::memory_order_relaxed) << "\n"
             << "heartstrings_responses_total{class=\"3xx\"} " << status_3xx_.load(std::memory_order_relaxed) << "\n"
@@ -502,13 +691,24 @@ private:
         return ok;
     }
 
+    static float method_to_code(std::string_view method) noexcept {
+        if (method == "GET") return static_cast<float>(pds::HttpMethodCode::Get);
+        if (method == "HEAD") return static_cast<float>(pds::HttpMethodCode::Head);
+        if (method == "POST") return static_cast<float>(pds::HttpMethodCode::Post);
+        if (method == "PUT" || method == "PATCH") return static_cast<float>(pds::HttpMethodCode::PutOrPatch);
+        if (method == "DELETE") return static_cast<float>(pds::HttpMethodCode::Delete);
+        if (method == "OPTIONS") return static_cast<float>(pds::HttpMethodCode::Options);
+        return static_cast<float>(pds::HttpMethodCode::Other);
+    }
+
     bool send_application_response(
         int descriptor,
         SSL* session,
         bool use_tls,
         const std::string& ip_address,
         const HTTPRequest& request,
-        bool close_after_response) {
+        bool close_after_response,
+        const RequestTiming& timing) {
         const auto started_at = std::chrono::steady_clock::now();
         const std::string rate_limit_ip = effective_client_ip(ip_address, request);
         const std::string_view req_path = [&]() {
@@ -556,12 +756,29 @@ private:
             std::string host = "localhost";
             if (const auto it = request.headers.find("host"); it != request.headers.end()) {
                 host = strip_host_port(it->second);
+                if (!is_valid_redirect_host(host)) {
+                    httpresponse bad_host{
+                        .statusCode = 400,
+                        .statusReason = "Bad Request",
+                        .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
+                        .body = "Invalid Host header",
+                        .suppressBody = request.method == "HEAD"
+                    };
+                    (void)send_simple_response(
+                        descriptor, session, use_tls, rate_limit_ip, request,
+                        std::move(bad_host), true, started_at);
+                    return false;
+                }
             }
+            const std::string_view target_path =
+                (!request.target.empty() && request.target.front() == '/')
+                ? std::string_view(request.target)
+                : std::string_view("/");
             std::string location = "https://" + host;
             if (redirect_https_port_ != 443) {
                 location += ":" + std::to_string(redirect_https_port_);
             }
-            location += request.target;
+            location.append(target_path.data(), target_path.size());
             httpresponse response{
                 .statusCode = 308,
                 .statusReason = "Permanent Redirect",
@@ -577,7 +794,8 @@ private:
                 std::move(response), close_after_response, started_at);
         }
 
-        if (!ip_rate_limiter_.reserve(rate_limit_ip)) {
+        const auto rate_reservation = ip_rate_limiter_.reserve_with_epoch(rate_limit_ip);
+        if (!rate_reservation) {
             total_rate_limited_.fetch_add(1, std::memory_order_relaxed);
             httpresponse response{
                 .statusCode = 429,
@@ -586,23 +804,69 @@ private:
                     {"Content-Type", "text/plain; charset=utf-8"},
                     {"Retry-After", std::to_string(ip_rate_limiter_.window_duration_value().count())}
                 },
-                .body = "Too Many Requests"
+                .body = "Too Many Requests",
+                .suppressBody = request.method == "HEAD"
             };
             return send_simple_response(
                 descriptor, session, use_tls, rate_limit_ip, request,
                 std::move(response), close_after_response, started_at);
         }
 
+        if (pattern_guard_.mode() != Heartstrings::PatternDetectionMode::Off) {
+            const std::size_t q_pos = request.target.find('?');
+            const std::size_t query_len = (q_pos == std::string::npos)
+                ? 0
+                : (request.target.size() - q_pos - 1);
+            const float total_bytes = static_cast<float>(timing.raw_bytes_received);
+            const float total_sec = std::max(
+                (timing.header_read_ms + timing.body_read_ms) / 1000.0f, 0.0005f);
+            pds::ConnectionEvent ev{};
+            ev.inter_arrival_ms = 0.0f;
+            ev.header_read_ms = timing.header_read_ms;
+            ev.body_read_ms = timing.body_read_ms;
+            ev.bytes_received = total_bytes;
+            ev.bytes_per_sec = total_bytes / total_sec;
+            ev.uri_length = static_cast<float>(req_path.size());
+            ev.query_length = static_cast<float>(query_len);
+            ev.header_count = static_cast<float>(request.headers.size());
+            ev.uri_special_char_ratio = pds::ConnectionEvent::compute_uri_special_ratio(request.target);
+            ev.method_code = method_to_code(request.method);
+            ev.has_user_agent = request.headers.contains("user-agent") ? 1.0f : 0.0f;
+            ev.is_keepalive_reuse = timing.is_keepalive_reuse ? 1.0f : 0.0f;
+            ev.status_class = 0.0f;
+            ev.is_parse_error = 0.0f;
+            ev.ip_requests_in_window = 0.0f;
+            ev.ip_error_ratio = 0.0f;
+
+            const auto eval = pattern_guard_.evaluate_and_record(rate_limit_ip, ev);
+            if (eval.suspicious) {
+                total_pattern_flagged_.fetch_add(1, std::memory_order_relaxed);
+                if (pattern_guard_.mode() == Heartstrings::PatternDetectionMode::Shadow) {
+                    emit_shadow_pattern_warning(
+                        rate_limit_ip,
+                        eval,
+                        "method=" + sanitize_console_token(request.method, 16) +
+                        " target=" + sanitize_console_token(request.target));
+                }
+            }
+            if (eval.should_drop) {
+                total_pattern_dropped_.fetch_add(1, std::memory_order_relaxed);
+                ip_rate_limiter_.release_reservation(rate_limit_ip, rate_reservation->epoch);
+                return false;
+            }
+        }
+
         const std::size_t budget_limit = memory_budget_.limit();
         if (request.method == "POST" && application_handler_.is_post_quantum_request(request) &&
             (budget_limit < 10 * 1024 * 1024 ||
              request.body.size() > budget_limit - 10 * 1024 * 1024)) {
-            ip_rate_limiter_.release_reservation(rate_limit_ip);
+            ip_rate_limiter_.release_reservation(rate_limit_ip, rate_reservation->epoch);
             httpresponse response{
                 .statusCode = 503,
                 .statusReason = "Service Unavailable",
                 .headers = {{"Content-Type", "text/plain; charset=utf-8"}},
-                .body = "Memory budget exhausted"
+                .body = "Memory budget exhausted",
+                .suppressBody = request.method == "HEAD"
             };
             return send_simple_response(
                 descriptor, session, use_tls, rate_limit_ip, request,
@@ -610,8 +874,9 @@ private:
         }
         ApplicationResponse application_response = application_handler_.handle(request);
         httpresponse response = std::move(application_response.response);
+        pattern_guard_.record_status(rate_limit_ip, response.statusCode);
         if (!IPRateLimiter::is_success_status(response.statusCode)) {
-            ip_rate_limiter_.release_reservation(rate_limit_ip);
+            ip_rate_limiter_.release_reservation(rate_limit_ip, rate_reservation->epoch);
         }
         response.httpVersion = request.version;
         response.headers.insert_or_assign(
@@ -715,8 +980,7 @@ private:
             if (session == nullptr || SSL_set_fd(session, descriptor) != 1 ||
                 !complete_tls_handshake(descriptor, session)) {
                 if (session != nullptr) SSL_free(session);
-                close(descriptor);
-                forget_client(descriptor);
+                close_and_forget_client(descriptor, false);
                 return;
             }
         }
@@ -733,9 +997,59 @@ private:
         std::optional<std::size_t> header_end;
         std::optional<std::size_t> expected_request_bytes;
         std::optional<std::chrono::steady_clock::time_point> request_started;
+        std::optional<std::chrono::steady_clock::time_point> headers_completed_at;
+        std::size_t requests_on_connection = 0;
         auto last_activity = std::chrono::steady_clock::now();
         std::array<std::uint8_t, 8192> read_buffer{};
         bool should_close = false;
+
+        auto record_parse_error_pattern = [&](std::size_t raw_bytes, std::string_view reason) -> bool {
+            if (pattern_guard_.mode() == Heartstrings::PatternDetectionMode::Off) {
+                return false;
+            }
+            const auto client_ip = effective_client_ip_from_raw(ip_address, request_bytes);
+            if (!client_ip) {
+                return false;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const float header_ms = request_started
+                ? std::max(0.0f, std::chrono::duration<float, std::milli>(
+                    headers_completed_at.value_or(now) - *request_started).count())
+                : 0.0f;
+            const float body_ms = headers_completed_at
+                ? std::max(0.0f, std::chrono::duration<float, std::milli>(
+                    now - *headers_completed_at).count())
+                : 0.0f;
+            const float total_bytes = static_cast<float>(raw_bytes);
+            const float total_sec = std::max((header_ms + body_ms) / 1000.0f, 0.0005f);
+            pds::ConnectionEvent ev{};
+            ev.inter_arrival_ms = 0.0f;
+            ev.header_read_ms = header_ms;
+            ev.body_read_ms = body_ms;
+            ev.bytes_received = total_bytes;
+            ev.bytes_per_sec = total_bytes / total_sec;
+            ev.has_user_agent = 0.0f;
+            ev.is_keepalive_reuse = (requests_on_connection > 0) ? 1.0f : 0.0f;
+            ev.status_class = static_cast<float>(pds::StatusClass::ParseErrorOrDropped);
+            ev.is_parse_error = 1.0f;
+            ev.ip_requests_in_window = 0.0f;
+            ev.ip_error_ratio = 0.0f;
+            const auto eval = pattern_guard_.evaluate_and_record(*client_ip, ev);
+            if (eval.suspicious) {
+                total_pattern_flagged_.fetch_add(1, std::memory_order_relaxed);
+                if (pattern_guard_.mode() == Heartstrings::PatternDetectionMode::Shadow) {
+                    emit_shadow_pattern_warning(
+                        *client_ip,
+                        eval,
+                        "reason=" + sanitize_console_token(reason, 32));
+                }
+            }
+            if (eval.should_drop) {
+                total_pattern_dropped_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        };
 
         auto peek_content_length_total = [](
             std::span<const std::uint8_t> buf, std::size_t hdr_end) -> std::optional<std::size_t> {
@@ -782,6 +1096,9 @@ private:
             }
             if (!request_bytes.empty() && request_started &&
                 std::chrono::steady_clock::now() - *request_started >= request_read_timeout_) {
+                if (record_parse_error_pattern(request_bytes.size(), "request_timeout")) {
+                    break;
+                }
                 httpresponse timeout_response{
                     .statusCode = 408,
                     .statusReason = "Request Timeout",
@@ -807,6 +1124,7 @@ private:
                     header_end = HTTPParser::find_header_end(request_bytes, scanned_for_header_end);
                     scanned_for_header_end = request_bytes.size();
                     if (header_end) {
+                        headers_completed_at = std::chrono::steady_clock::now();
                         expected_request_bytes = peek_content_length_total(request_bytes, *header_end);
                     }
                 }
@@ -821,18 +1139,38 @@ private:
                     auto parsed = parser.parse();
                     if (parsed) {
                         const std::size_t consumed = parser.bytesConsumed();
+                        const auto completed_at = std::chrono::steady_clock::now();
+                        const float header_ms = (request_started && headers_completed_at)
+                            ? std::max(0.0f, std::chrono::duration<float, std::milli>(
+                                *headers_completed_at - *request_started).count())
+                            : 0.0f;
+                        const float body_ms = headers_completed_at
+                            ? std::max(0.0f, std::chrono::duration<float, std::milli>(
+                                completed_at - *headers_completed_at).count())
+                            : 0.0f;
+                        const RequestTiming timing{
+                            .header_read_ms = header_ms,
+                            .body_read_ms = body_ms,
+                            .raw_bytes_received = consumed,
+                            .is_keepalive_reuse = (requests_on_connection > 0),
+                        };
+                        ++requests_on_connection;
                         const bool close_after_response =
                             stop_requested_.load() || !request_allows_keep_alive(*parsed);
                         if (!send_application_response(
-                                descriptor, session, use_tls, ip_address, *parsed, close_after_response)) {
+                                descriptor, session, use_tls, ip_address, *parsed, close_after_response, timing)) {
                             break;
                         }
                         request_bytes.erase(
                             request_bytes.begin(),
                             request_bytes.begin() + static_cast<std::ptrdiff_t>(consumed));
+                        if (request_bytes.empty() && request_bytes.capacity() > 65536) {
+                            std::vector<std::uint8_t>().swap(request_bytes);
+                        }
                         memory_lease.release(consumed);
                         scanned_for_header_end = 0;
                         header_end.reset();
+                        headers_completed_at.reset();
                         expected_request_bytes.reset();
                         request_started = request_bytes.empty()
                             ? std::nullopt
@@ -842,6 +1180,9 @@ private:
                         continue;
                     }
                     if (parsed.error() != HTTPParserError::UnexpectedEOF) {
+                        if (record_parse_error_pattern(request_bytes.size(), "parse_error")) {
+                            break;
+                        }
                         httpresponse response = parser_error_response(parsed.error());
                         response.headers["Connection"] = "close";
                         httpSerializer serializer;
@@ -855,8 +1196,12 @@ private:
                 }
             }
 
+            const auto read_deadline = request_started
+                ? std::optional(*request_started + request_read_timeout_)
+                : std::optional(last_activity + keep_alive_idle_timeout_);
             const ssize_t bytes_read = read_client(
-                descriptor, session, read_buffer.data(), read_buffer.size());
+                descriptor, session, read_buffer.data(), read_buffer.size(), read_deadline,
+                request_bytes.empty());
             if (bytes_read > 0) {
                 if (request_bytes.empty()) request_started = std::chrono::steady_clock::now();
                 const auto read_count = static_cast<std::size_t>(bytes_read);
@@ -864,6 +1209,10 @@ private:
                     request_bytes.size() + read_count > maximum_request_size_;
                 const bool reserved = !exceeds_request_limit && memory_lease.try_reserve(read_count);
                 if (exceeds_request_limit || !reserved) {
+                    if (exceeds_request_limit &&
+                        record_parse_error_pattern(request_bytes.size() + read_count, "request_too_large")) {
+                        break;
+                    }
                     httpresponse response{
                         .statusCode = exceeds_request_limit ? 413 : 503,
                         .statusReason = exceeds_request_limit
@@ -898,16 +1247,18 @@ private:
             (void)SSL_shutdown(session);
             SSL_free(session);
         }
-        shutdown(descriptor, SHUT_RDWR);
-        close(descriptor);
-        forget_client(descriptor);
+        close_and_forget_client(descriptor, true);
     }
 
-    void forget_client(int descriptor) {
+    void close_and_forget_client(int descriptor, bool send_shutdown) {
         {
             std::lock_guard lock(clients_mutex_);
             active_sockets_.erase(descriptor);
         }
+        if (send_shutdown) {
+            shutdown(descriptor, SHUT_RDWR);
+        }
+        close(descriptor);
         active_connections_.fetch_sub(1);
     }
 
@@ -945,17 +1296,31 @@ private:
                 std::lock_guard lock(clients_mutex_);
                 active_sockets_.insert(descriptor);
             }
+            struct AcceptRollbackGuard {
+                socket_native* self;
+                int fd;
+                bool active = true;
+                ~AcceptRollbackGuard() {
+                    if (active) {
+                        self->close_and_forget_client(fd, false);
+                    }
+                }
+            } rollback_guard{this, descriptor, true};
+
             const std::string ip_address = format_peer_address(client_address);
             auto finished = std::make_shared<std::atomic<bool>>(false);
+            client_threads_.reserve(client_threads_.size() + 1);
+            std::jthread worker([this, descriptor, use_tls, ip_address, finished] {
+                struct FinishGuard {
+                    std::shared_ptr<std::atomic<bool>> flag;
+                    ~FinishGuard() { flag->store(true, std::memory_order_release); }
+                } guard{finished};
+                serve_client(descriptor, use_tls, ip_address);
+            });
+            rollback_guard.active = false;
             client_threads_.push_back(ClientWorker{
-                .finished = finished,
-                .thread = std::jthread([this, descriptor, use_tls, ip_address, finished] {
-                    struct FinishGuard {
-                        std::shared_ptr<std::atomic<bool>> flag;
-                        ~FinishGuard() { flag->store(true, std::memory_order_release); }
-                    } guard{finished};
-                    serve_client(descriptor, use_tls, ip_address);
-                })
+                .finished = std::move(finished),
+                .thread = std::move(worker)
             });
             worker_thread_count_.store(client_threads_.size(), std::memory_order_relaxed);
         }
@@ -974,6 +1339,14 @@ public:
 
     ~socket_native() {
         stop();
+        {
+            std::lock_guard lock(clients_mutex_);
+            for (const int descriptor : active_sockets_) {
+                shutdown(descriptor, SHUT_RDWR);
+            }
+        }
+        client_threads_.clear();
+        worker_thread_count_.store(0, std::memory_order_relaxed);
         if (listener_socket_ >= 0) close(listener_socket_);
         if (tls_listener_socket_ >= 0) close(tls_listener_socket_);
         if (tls_context_ != nullptr) SSL_CTX_free(tls_context_);
@@ -1101,6 +1474,28 @@ public:
             return std::unexpected<std::string>("Access log must be configured before start()");
         }
         return access_logger_.configure(mode, format, memory_bytes, std::move(file_path));
+    }
+
+    std::expected<void, std::string> configure_pattern_detection(
+        Heartstrings::PatternDetectionMode mode,
+        const std::filesystem::path& weights_file,
+        std::optional<float> threshold_override = std::nullopt,
+        std::size_t max_tracked_ips = Heartstrings::ConnectionPatternGuard::default_max_tracked_ips,
+        std::size_t min_events_before_enforce = Heartstrings::ConnectionPatternGuard::default_min_events_before_enforce) {
+        if (started_) {
+            return std::unexpected<std::string>(
+                "Pattern detection must be configured before start()");
+        }
+        return pattern_guard_.configure(
+            mode, weights_file, threshold_override, max_tracked_ips, min_events_before_enforce);
+    }
+
+    std::uint64_t pattern_flagged_count() const noexcept {
+        return total_pattern_flagged_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t pattern_dropped_count() const noexcept {
+        return total_pattern_dropped_.load(std::memory_order_relaxed);
     }
 
     std::vector<std::string> snapshot_in_memory_logs() const {

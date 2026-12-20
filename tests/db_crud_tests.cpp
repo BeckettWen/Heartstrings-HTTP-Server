@@ -381,3 +381,92 @@ TEST(FoundationDBCrudTest, LiveBundledFoundationDBCrudAndHybridMode) {
     EXPECT_EQ(script_res.response.statusCode, 200);
     EXPECT_EQ(script_res.response.body, "{\"source\":\"script\"}");
 }
+
+TEST(AuthTokenResolution, EnvTokenFailsClosedWhenUnsetOrEmptyAndAllowsExplicitNoAuth) {
+    const auto dir = make_temp_dir("env_token");
+    const auto script = write_script(dir / "ping.sh",
+        "#!/bin/bash\n"
+        "printf '{\"ok\":true}'\n");
+
+    ::unsetenv("HEARTSTRINGS_TEST_MISSING_TOKEN");
+
+    // 1. Unset env: variable fails gateway creation for both ScriptCrud and FoundationDB
+    auto script_missing = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET", .route = "/api/ping", .script_path = script}},
+        .auth_token = "env:HEARTSTRINGS_TEST_MISSING_TOKEN"
+    });
+    EXPECT_FALSE(script_missing.has_value());
+
+    auto script_empty_name = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET", .route = "/api/ping", .script_path = script}},
+        .auth_token = "env:"
+    });
+    EXPECT_FALSE(script_empty_name.has_value());
+
+    auto fdb_missing = Heartstrings::FoundationDBGateway::create(Heartstrings::FoundationDBConfig{
+        .route = "/api/db",
+        .auth_token = "env:HEARTSTRINGS_TEST_MISSING_TOKEN"
+    });
+    EXPECT_FALSE(fdb_missing.has_value());
+
+    // 2. Empty env: variable also fails gateway creation
+    ::setenv("HEARTSTRINGS_TEST_EMPTY_TOKEN", "", 1);
+    auto script_empty_val = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET", .route = "/api/ping", .script_path = script}},
+        .auth_token = "env:HEARTSTRINGS_TEST_EMPTY_TOKEN"
+    });
+    EXPECT_FALSE(script_empty_val.has_value());
+    ::unsetenv("HEARTSTRINGS_TEST_EMPTY_TOKEN");
+
+    // 3. Valid env: variable succeeds and enforces Bearer auth
+    ::setenv("HEARTSTRINGS_TEST_VALID_TOKEN", "env-secret-123", 1);
+    auto script_valid = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET", .route = "/api/ping", .script_path = script}},
+        .auth_token = "env:HEARTSTRINGS_TEST_VALID_TOKEN"
+    });
+    ASSERT_TRUE(script_valid.has_value()) << script_valid.error();
+    EXPECT_EQ((*script_valid)->handle(make_request("GET", "/api/ping")).statusCode, 401);
+    EXPECT_EQ((*script_valid)->handle(make_request("GET", "/api/ping", "", "Bearer env-secret-123")).statusCode, 200);
+    ::unsetenv("HEARTSTRINGS_TEST_VALID_TOKEN");
+
+    // 4. Explicit empty auth_token ("") still allows unauthenticated access (Option B)
+    auto script_no_auth = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET", .route = "/api/ping", .script_path = script}},
+        .auth_token = ""
+    });
+    ASSERT_TRUE(script_no_auth.has_value()) << script_no_auth.error();
+    EXPECT_EQ((*script_no_auth)->handle(make_request("GET", "/api/ping")).statusCode, 200);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(ScriptCrudGatewayTest, DoesNotLeakParentEnvironmentSecrets) {
+    const auto dir = std::filesystem::temp_directory_path() / "heartstrings_script_env_test";
+    std::filesystem::create_directories(dir);
+    const auto script = dir / "check_env.sh";
+    {
+        std::ofstream out(script);
+        out << "#!/bin/sh\n"
+            << "printf '{\"method\":\"%s\",\"secret\":\"%s\"}' "
+            << "\"$HEARTSTRINGS_METHOD\" \"${HEARTSTRINGS_TEST_SECRET_LEAK:-}\"\n";
+    }
+    ::chmod(script.c_str(), 0755);
+
+    ::setenv("HEARTSTRINGS_TEST_SECRET_LEAK", "super-secret-do-not-leak", 1);
+
+    auto gateway = Heartstrings::ScriptCrudGateway::create(Heartstrings::ScriptCrudConfig{
+        .routes = {{.method = "GET", .route = "/api/env", .script_path = script}},
+        .auth_token = ""
+    });
+    ASSERT_TRUE(gateway.has_value()) << gateway.error();
+
+    const httpresponse resp = (*gateway)->handle(make_request("GET", "/api/env"));
+    ::unsetenv("HEARTSTRINGS_TEST_SECRET_LEAK");
+
+    EXPECT_EQ(resp.statusCode, 200);
+    EXPECT_EQ(resp.body, "{\"method\":\"GET\",\"secret\":\"\"}");
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

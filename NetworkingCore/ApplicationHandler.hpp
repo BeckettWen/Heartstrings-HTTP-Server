@@ -172,6 +172,9 @@ private:
     }
 
     static bool is_safe_relative_subpath(std::string_view rel) {
+        if (!rel.empty() && rel.front() == '/') {
+            return false;
+        }
         if (rel.find('\0') != std::string_view::npos ||
             rel.find('\\') != std::string_view::npos) {
             return false;
@@ -269,6 +272,9 @@ private:
         }
 
         if (!best_match) return std::nullopt;
+        while (!best_relative.empty() && best_relative.front() == '/') {
+            best_relative.erase(best_relative.begin());
+        }
         if (!is_safe_relative_subpath(best_relative)) return std::nullopt;
         auto decoded = percent_decode(best_relative);
         if (!decoded || !is_safe_relative_subpath(*decoded)) return std::nullopt;
@@ -279,8 +285,7 @@ private:
         }
 
         std::error_code ec;
-        const auto canonical_root = std::filesystem::weakly_canonical(best_match->root_directory, ec);
-        if (ec) return std::nullopt;
+        const auto& canonical_root = best_match->root_directory;
 
         const auto canonical_candidate =
             std::filesystem::weakly_canonical(canonical_root / best_relative, ec);
@@ -376,21 +381,33 @@ public:
             return std::unexpected<std::string>("Directory path must not be empty");
         }
         const std::string normalized_prefix = normalize_route(route_prefix);
+        std::string normalized_host;
+        if (!host.empty()) {
+            normalized_host = normalize_host(host);
+            if (normalized_host.empty()) {
+                return std::unexpected<std::string>("Host must not be whitespace-only");
+            }
+        }
+        std::error_code ec;
+        std::filesystem::path canonical_dir = std::filesystem::weakly_canonical(directory, ec);
+        if (ec) {
+            canonical_dir = std::move(directory);
+        }
 
         std::unique_lock lock(mutex_);
         auto& target_list = [&]() -> std::vector<DirectoryEntry>& {
-            if (host.empty()) return dir_routes_;
-            return host_dir_routes_[normalize_host(host)];
+            if (normalized_host.empty()) return dir_routes_;
+            return host_dir_routes_[normalized_host];
         }();
         for (auto& existing : target_list) {
             if (existing.prefix == normalized_prefix) {
-                existing.root_directory = std::move(directory);
+                existing.root_directory = std::move(canonical_dir);
                 return {};
             }
         }
         target_list.push_back(DirectoryEntry{
             .prefix = normalized_prefix,
-            .root_directory = std::move(directory)
+            .root_directory = std::move(canonical_dir)
         });
         return {};
     }
@@ -820,45 +837,15 @@ public:
             return ApplicationResponse{.response = std::move(response)};
         }
 
-        struct stat meta_stat{};
-        const bool has_meta_stat = (::stat(file_entry->path.c_str(), &meta_stat) == 0 && S_ISREG(meta_stat.st_mode));
-        std::string etag;
-        std::string last_modified;
         std::string cache_control;
         {
             std::shared_lock lock(config_mutex_);
             cache_control = cache_control_;
         }
-        if (has_meta_stat) {
-            etag = make_etag(meta_stat);
-            last_modified = format_http_date(meta_stat.st_mtime);
-
-            bool not_modified = false;
-            if (const auto inm = request.headers.find("if-none-match");
-                inm != request.headers.end()) {
-                not_modified = etag_matches(inm->second, etag);
-            } else if (const auto ims = request.headers.find("if-modified-since");
-                       ims != request.headers.end()) {
-                not_modified = (string_utils::trim_ows(ims->second) == last_modified);
-            }
-            if (not_modified) {
-                httpresponse response{
-                    .statusCode = 304,
-                    .statusReason = "Not Modified",
-                    .headers = {
-                        {"ETag", std::move(etag)},
-                        {"Last-Modified", std::move(last_modified)}
-                    },
-                    .suppressBody = true
-                };
-                if (!cache_control.empty()) {
-                    response.headers["Cache-Control"] = std::move(cache_control);
-                }
-                return ApplicationResponse{.response = std::move(response)};
-            }
-        }
 
         std::string response_content_type;
+        struct stat meta_stat{};
+        bool has_meta_stat = false;
 #if defined(__APPLE__)
         std::int32_t opened_descriptor = -1;
         std::uint64_t file_size = 0;
@@ -886,12 +873,20 @@ public:
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
+        if (descriptor >= 0) {
+            if (::fstat(descriptor, &meta_stat) == 0 && S_ISREG(meta_stat.st_mode) && meta_stat.st_size >= 0) {
+                has_meta_stat = true;
+                file_size = static_cast<std::uint64_t>(meta_stat.st_size);
+            }
+        } else {
+            has_meta_stat = (::stat(file_entry->path.c_str(), &meta_stat) == 0 && S_ISREG(meta_stat.st_mode));
+        }
         response_content_type = content_type_buffer.data();
         if (response_content_type == "application/octet-stream") {
             response_content_type = content_type(file_entry->path);
         }
 #else
-        const int descriptor = ::open(file_entry->path.c_str(), O_RDONLY | O_CLOEXEC);
+        const int descriptor = ::open(file_entry->path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (descriptor == -1) {
             if (errno == ENOENT || errno == ENOTDIR) {
                 auto response = custom_or_default_error(404, "Not Found", "Not Found");
@@ -903,23 +898,63 @@ public:
             return ApplicationResponse{.response = std::move(response)};
         }
 
-        struct stat file_status{};
-        if (fstat(descriptor, &file_status) == -1) {
+        if (::fstat(descriptor, &meta_stat) == -1) {
             ::close(descriptor);
             auto response = custom_or_default_error(500, "Internal Server Error", "File could not be inspected");
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
-        if (!S_ISREG(file_status.st_mode) || file_status.st_size < 0) {
+        if (!S_ISREG(meta_stat.st_mode) || meta_stat.st_size < 0) {
             ::close(descriptor);
             auto response = custom_or_default_error(404, "Not Found", "Not Found");
             response.suppressBody = request.method == "HEAD";
             return ApplicationResponse{.response = std::move(response)};
         }
-
-        const auto file_size = static_cast<std::uint64_t>(file_status.st_size);
+        has_meta_stat = true;
+        const auto file_size = static_cast<std::uint64_t>(meta_stat.st_size);
         response_content_type = content_type(file_entry->path);
 #endif
+
+        std::string etag;
+        std::string last_modified;
+        if (has_meta_stat) {
+            etag = make_etag(meta_stat);
+            last_modified = format_http_date(meta_stat.st_mtime);
+
+            bool not_modified = false;
+            if (const auto inm = request.headers.find("if-none-match");
+                inm != request.headers.end()) {
+                not_modified = etag_matches(inm->second, etag);
+            } else if (const auto ims = request.headers.find("if-modified-since");
+                       ims != request.headers.end()) {
+                const std::string trimmed_ims = string_utils::trim_ows(ims->second);
+                std::tm parsed_tm{};
+                const char* end_ptr = ::strptime(
+                    trimmed_ims.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &parsed_tm);
+                if (end_ptr != nullptr && *end_ptr == '\0') {
+                    const std::time_t ims_time = ::timegm(&parsed_tm);
+                    not_modified = (meta_stat.st_mtime <= ims_time);
+                } else {
+                    not_modified = (trimmed_ims == last_modified);
+                }
+            }
+            if (not_modified) {
+                if (descriptor >= 0) ::close(descriptor);
+                httpresponse response{
+                    .statusCode = 304,
+                    .statusReason = "Not Modified",
+                    .headers = {
+                        {"ETag", std::move(etag)},
+                        {"Last-Modified", std::move(last_modified)}
+                    },
+                    .suppressBody = true
+                };
+                if (!cache_control.empty()) {
+                    response.headers["Cache-Control"] = std::move(cache_control);
+                }
+                return ApplicationResponse{.response = std::move(response)};
+            }
+        }
         std::uint64_t stream_offset = 0;
         std::uint64_t stream_length = file_size;
         int status_code = 200;

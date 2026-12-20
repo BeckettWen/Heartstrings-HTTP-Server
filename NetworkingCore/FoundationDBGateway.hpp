@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -62,12 +64,19 @@ inline std::string json_escape(std::string_view input) {
     return out;
 }
 
-inline std::string resolve_auth_token(const std::string& raw) {
+inline std::expected<std::string, std::string> resolve_auth_token(const std::string& raw) {
     if (raw.starts_with("env:")) {
         const std::string var_name = raw.substr(4);
-        if (var_name.empty()) return {};
+        if (var_name.empty()) {
+            return std::unexpected<std::string>(
+                "Auth token 'env:' reference is missing an environment variable name");
+        }
         const char* env_val = std::getenv(var_name.c_str());
-        return env_val ? std::string(env_val) : std::string{};
+        if (env_val == nullptr || *env_val == '\0') {
+            return std::unexpected<std::string>(
+                "Auth token environment variable '" + var_name + "' is unset or empty");
+        }
+        return std::string(env_val);
     }
     return raw;
 }
@@ -133,7 +142,8 @@ inline std::optional<std::string> percent_decode(std::string_view input) {
     return out;
 }
 
-inline std::string query_param(std::string_view query, std::string_view key) {
+inline std::expected<std::string, std::string> query_param(
+    std::string_view query, std::string_view key) {
     std::size_t pos = 0;
     while (pos < query.size()) {
         const std::size_t amp = query.find('&', pos);
@@ -143,14 +153,18 @@ inline std::string query_param(std::string_view query, std::string_view key) {
         const std::size_t eq = pair.find('=');
         const std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
         if (k == key) {
-            if (eq == std::string_view::npos) return {};
+            if (eq == std::string_view::npos) return std::string{};
             auto decoded = percent_decode(pair.substr(eq + 1));
-            return decoded.value_or(std::string{});
+            if (!decoded) {
+                return std::unexpected<std::string>(
+                    "Malformed percent-encoding in query parameter '" + std::string(key) + "'");
+            }
+            return std::move(*decoded);
         }
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
     }
-    return {};
+    return std::string{};
 }
 
 inline httpresponse json_response(int status, std::string reason, std::string body) {
@@ -244,8 +258,8 @@ public:
     FnFutureGetKeyValueArray future_get_keyvalue_array = nullptr;
     FnFutureDestroy future_destroy = nullptr;
 
-    static FoundationDBRuntime& instance() {
-        static FoundationDBRuntime runtime;
+    static std::shared_ptr<FoundationDBRuntime> instance() {
+        static std::shared_ptr<FoundationDBRuntime> runtime(new FoundationDBRuntime());
         return runtime;
     }
 
@@ -254,105 +268,126 @@ public:
         int api_version) {
         std::lock_guard lock(mutex_);
         if (initialized_) return {};
-
-        std::vector<std::filesystem::path> candidates;
-        if (!explicit_library.empty()) {
-            candidates.push_back(explicit_library);
-        } else {
-            // 1. Bundled FoundationDB library shipped alongside Heartstrings
-#if defined(__APPLE__)
-            constexpr const char* lib_name = "libfdb_c.dylib";
-#else
-            constexpr const char* lib_name = "libfdb_c.so";
-#endif
-            std::error_code ec;
-            const auto cwd = std::filesystem::current_path(ec);
-            if (!ec) {
-                candidates.push_back(cwd / "foundationdb" / "lib" / lib_name);
-                candidates.push_back(cwd / "FoundationDB" / "lib" / lib_name);
-            }
-            candidates.push_back(std::filesystem::path("/usr/local/lib") / lib_name);
-            candidates.push_back(std::filesystem::path("/opt/homebrew/lib") / lib_name);
-            candidates.push_back(std::filesystem::path(lib_name));
-        }
-
-        std::string last_error;
-        for (const auto& candidate : candidates) {
-            void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (handle) {
-                library_ = handle;
-                loaded_library_path_ = candidate;
-                break;
-            }
-            const char* err = dlerror();
-            last_error = err ? err : "unknown dlopen error";
+        if (!network_setup_error_.empty()) {
+            return std::unexpected<std::string>(network_setup_error_);
         }
 
         if (!library_) {
-            return std::unexpected<std::string>(
-                "Could not load Apple FoundationDB client library (libfdb_c): " + last_error);
+            std::vector<std::filesystem::path> candidates;
+            if (!explicit_library.empty()) {
+                candidates.push_back(explicit_library);
+            } else {
+                // 1. Bundled FoundationDB library shipped alongside Heartstrings
+#if defined(__APPLE__)
+                constexpr const char* lib_name = "libfdb_c.dylib";
+#else
+                constexpr const char* lib_name = "libfdb_c.so";
+#endif
+                std::error_code ec;
+                const auto cwd = std::filesystem::current_path(ec);
+                if (!ec) {
+                    candidates.push_back(cwd / "foundationdb" / "lib" / lib_name);
+                    candidates.push_back(cwd / "FoundationDB" / "lib" / lib_name);
+                }
+                candidates.push_back(std::filesystem::path("/usr/local/lib") / lib_name);
+                candidates.push_back(std::filesystem::path("/opt/homebrew/lib") / lib_name);
+                candidates.push_back(std::filesystem::path(lib_name));
+            }
+
+            std::string last_error;
+            for (const auto& candidate : candidates) {
+                void* handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (handle) {
+                    library_ = handle;
+                    loaded_library_path_ = candidate;
+                    break;
+                }
+                const char* err = dlerror();
+                last_error = err ? err : "unknown dlopen error";
+            }
+
+            if (!library_) {
+                return std::unexpected<std::string>(
+                    "Could not load Apple FoundationDB client library (libfdb_c): " + last_error);
+            }
+
+            auto load_sym = [&](auto& fn, const char* name) -> bool {
+                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(library_, name));
+                return fn != nullptr;
+            };
+
+            const bool symbols_ok =
+                load_sym(select_api_version_impl, "fdb_select_api_version_impl") &&
+                load_sym(get_error, "fdb_get_error") &&
+                load_sym(setup_network, "fdb_setup_network") &&
+                load_sym(run_network, "fdb_run_network") &&
+                load_sym(stop_network, "fdb_stop_network") &&
+                load_sym(create_database, "fdb_create_database") &&
+                load_sym(database_destroy, "fdb_database_destroy") &&
+                load_sym(database_create_transaction, "fdb_database_create_transaction") &&
+                load_sym(transaction_destroy, "fdb_transaction_destroy") &&
+                load_sym(transaction_set_option, "fdb_transaction_set_option") &&
+                load_sym(transaction_get, "fdb_transaction_get") &&
+                load_sym(transaction_get_range, "fdb_transaction_get_range") &&
+                load_sym(transaction_set, "fdb_transaction_set") &&
+                load_sym(transaction_clear, "fdb_transaction_clear") &&
+                load_sym(transaction_commit, "fdb_transaction_commit") &&
+                load_sym(transaction_on_error, "fdb_transaction_on_error") &&
+                load_sym(future_block_until_ready, "fdb_future_block_until_ready") &&
+                load_sym(future_get_error, "fdb_future_get_error") &&
+                load_sym(future_get_value, "fdb_future_get_value") &&
+                load_sym(future_get_keyvalue_array, "fdb_future_get_keyvalue_array") &&
+                load_sym(future_destroy, "fdb_future_destroy");
+
+            if (!symbols_ok) {
+                clear_symbols();
+                dlclose(library_);
+                library_ = nullptr;
+                return std::unexpected<std::string>(
+                    "FoundationDB library '" + loaded_library_path_.string() +
+                    "' is missing required C API symbols");
+            }
         }
 
-        auto load_sym = [&](auto& fn, const char* name) -> bool {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(library_, name));
-            return fn != nullptr;
-        };
-
-        const bool symbols_ok =
-            load_sym(select_api_version_impl, "fdb_select_api_version_impl") &&
-            load_sym(get_error, "fdb_get_error") &&
-            load_sym(setup_network, "fdb_setup_network") &&
-            load_sym(run_network, "fdb_run_network") &&
-            load_sym(stop_network, "fdb_stop_network") &&
-            load_sym(create_database, "fdb_create_database") &&
-            load_sym(database_destroy, "fdb_database_destroy") &&
-            load_sym(database_create_transaction, "fdb_database_create_transaction") &&
-            load_sym(transaction_destroy, "fdb_transaction_destroy") &&
-            load_sym(transaction_set_option, "fdb_transaction_set_option") &&
-            load_sym(transaction_get, "fdb_transaction_get") &&
-            load_sym(transaction_get_range, "fdb_transaction_get_range") &&
-            load_sym(transaction_set, "fdb_transaction_set") &&
-            load_sym(transaction_clear, "fdb_transaction_clear") &&
-            load_sym(transaction_commit, "fdb_transaction_commit") &&
-            load_sym(transaction_on_error, "fdb_transaction_on_error") &&
-            load_sym(future_block_until_ready, "fdb_future_block_until_ready") &&
-            load_sym(future_get_error, "fdb_future_get_error") &&
-            load_sym(future_get_value, "fdb_future_get_value") &&
-            load_sym(future_get_keyvalue_array, "fdb_future_get_keyvalue_array") &&
-            load_sym(future_destroy, "fdb_future_destroy");
-
-        if (!symbols_ok) {
-            dlclose(library_);
-            library_ = nullptr;
-            return std::unexpected<std::string>(
-                "FoundationDB library '" + loaded_library_path_.string() +
-                "' is missing required C API symbols");
-        }
-
-        if (const fdb_error_t err = select_api_version_impl(api_version, api_version); err != 0) {
-            return std::unexpected<std::string>(
-                std::string("fdb_select_api_version(") + std::to_string(api_version) + ") failed: " +
-                error_string(err));
+        if (!api_version_selected_) {
+            if (const fdb_error_t err = select_api_version_impl(api_version, api_version); err != 0) {
+                const std::string msg = format_error(get_error, err);
+                clear_symbols();
+                dlclose(library_);
+                library_ = nullptr;
+                return std::unexpected<std::string>(
+                    std::string("fdb_select_api_version(") + std::to_string(api_version) + ") failed: " +
+                    msg);
+            }
+            api_version_selected_ = true;
         }
 
         if (const fdb_error_t err = setup_network(); err != 0) {
-            return std::unexpected<std::string>(
-                std::string("fdb_setup_network failed: ") + error_string(err));
+            network_setup_error_ =
+                std::string("fdb_setup_network failed: ") + format_error(get_error, err);
+            return std::unexpected<std::string>(network_setup_error_);
         }
 
-        network_thread_ = std::thread([this]() {
-            (void)run_network();
-        });
+        try {
+            network_thread_ = std::thread([this]() {
+                (void)run_network();
+            });
+        } catch (const std::exception& e) {
+            network_setup_error_ =
+                std::string("Failed to start FoundationDB network thread: ") + e.what();
+            return std::unexpected<std::string>(network_setup_error_);
+        }
         initialized_ = true;
         return {};
     }
 
     std::string error_string(fdb_error_t code) const {
-        if (get_error) {
-            const char* msg = get_error(code);
-            if (msg) return std::string(msg);
+        FnGetError fn = nullptr;
+        {
+            std::lock_guard lock(mutex_);
+            fn = get_error;
         }
-        return "FoundationDB error " + std::to_string(code);
+        return format_error(fn, code);
     }
 
     ~FoundationDBRuntime() {
@@ -361,6 +396,7 @@ public:
             if (network_thread_.joinable()) network_thread_.join();
         }
         if (library_) {
+            clear_symbols();
             dlclose(library_);
             library_ = nullptr;
         }
@@ -371,8 +407,42 @@ private:
     FoundationDBRuntime(const FoundationDBRuntime&) = delete;
     FoundationDBRuntime& operator=(const FoundationDBRuntime&) = delete;
 
-    std::mutex mutex_;
+    static std::string format_error(FnGetError fn, fdb_error_t code) {
+        if (fn) {
+            const char* msg = fn(code);
+            if (msg) return std::string(msg);
+        }
+        return "FoundationDB error " + std::to_string(code);
+    }
+
+    void clear_symbols() noexcept {
+        select_api_version_impl = nullptr;
+        get_error = nullptr;
+        setup_network = nullptr;
+        run_network = nullptr;
+        stop_network = nullptr;
+        create_database = nullptr;
+        database_destroy = nullptr;
+        database_create_transaction = nullptr;
+        transaction_destroy = nullptr;
+        transaction_set_option = nullptr;
+        transaction_get = nullptr;
+        transaction_get_range = nullptr;
+        transaction_set = nullptr;
+        transaction_clear = nullptr;
+        transaction_commit = nullptr;
+        transaction_on_error = nullptr;
+        future_block_until_ready = nullptr;
+        future_get_error = nullptr;
+        future_get_value = nullptr;
+        future_get_keyvalue_array = nullptr;
+        future_destroy = nullptr;
+    }
+
+    mutable std::mutex mutex_;
     bool initialized_ = false;
+    bool api_version_selected_ = false;
+    std::string network_setup_error_;
     void* library_ = nullptr;
     std::filesystem::path loaded_library_path_;
     std::thread network_thread_;
@@ -389,9 +459,19 @@ public:
         while (config.route.size() > 1 && config.route.back() == '/') {
             config.route.pop_back();
         }
+        if (config.timeout_ms == 0 ||
+            config.timeout_ms > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            return std::unexpected<std::string>(
+                "FoundationDB timeout_ms must be between 1 and INT64_MAX");
+        }
 
-        auto& runtime = FoundationDBRuntime::instance();
-        if (auto init = runtime.ensure_initialized(config.library_path, config.api_version); !init) {
+        auto resolved_token = detail::resolve_auth_token(config.auth_token);
+        if (!resolved_token) {
+            return std::unexpected<std::string>(resolved_token.error());
+        }
+
+        auto runtime = FoundationDBRuntime::instance();
+        if (auto init = runtime->ensure_initialized(config.library_path, config.api_version); !init) {
             return std::unexpected<std::string>(init.error());
         }
 
@@ -399,23 +479,24 @@ public:
         const char* cluster_path = config.cluster_file.empty()
             ? nullptr
             : config.cluster_file.c_str();
-        if (const auto err = runtime.create_database(cluster_path, &db); err != 0 || !db) {
+        if (const auto err = runtime->create_database(cluster_path, &db); err != 0 || !db) {
             return std::unexpected<std::string>(
-                "fdb_create_database failed: " + runtime.error_string(err));
+                "fdb_create_database failed: " + runtime->error_string(err));
         }
 
         auto gateway = std::shared_ptr<FoundationDBGateway>(new FoundationDBGateway());
+        gateway->runtime_ = std::move(runtime);
         gateway->db_ = db;
         gateway->route_ = std::move(config.route);
         gateway->key_prefix_ = std::move(config.key_prefix);
         gateway->timeout_ms_ = static_cast<std::int64_t>(config.timeout_ms);
-        gateway->auth_token_ = detail::resolve_auth_token(config.auth_token);
+        gateway->auth_token_ = std::move(*resolved_token);
         return gateway;
     }
 
     ~FoundationDBGateway() {
-        if (db_) {
-            FoundationDBRuntime::instance().database_destroy(db_);
+        if (db_ && runtime_) {
+            runtime_->database_destroy(db_);
             db_ = nullptr;
         }
     }
@@ -426,6 +507,7 @@ public:
     const std::string& route() const noexcept { return route_; }
 
     bool matches_path(std::string_view path) const noexcept {
+        if (route_ == "/") return !path.empty() && path.front() == '/';
         if (path == route_) return true;
         if (path.size() > route_.size() && path.starts_with(route_) &&
             path[route_.size()] == '/') {
@@ -481,8 +563,11 @@ public:
             if (!decoded || decoded->empty()) {
                 return detail::json_error(400, "Bad Request", "Key is required in URL path for PUT update");
             }
-            const bool upsert = (detail::query_param(query, "upsert") == "true" ||
-                                 detail::query_param(query, "upsert") == "1");
+            auto upsert_res = detail::query_param(query, "upsert");
+            if (!upsert_res) {
+                return detail::json_error(400, "Bad Request", upsert_res.error());
+            }
+            const bool upsert = (*upsert_res == "true" || *upsert_res == "1");
             return handle_update(*decoded, request.body, upsert);
         }
 
@@ -502,18 +587,22 @@ public:
 private:
     FoundationDBGateway() = default;
 
+    std::shared_ptr<FoundationDBRuntime> runtime_;
     FoundationDBRuntime::FDBDatabase* db_ = nullptr;
     std::string route_;
     std::string key_prefix_;
     std::int64_t timeout_ms_ = 5000;
     std::string auth_token_;
 
-    static std::string strinc(std::string prefix) {
+    static std::optional<std::string> strinc(std::string prefix) {
+        if (prefix.empty()) {
+            return std::string(1, '\xFF');
+        }
         while (!prefix.empty() && static_cast<unsigned char>(prefix.back()) == 0xFF) {
             prefix.pop_back();
         }
         if (prefix.empty()) {
-            return std::string(1, '\xFF');
+            return std::nullopt;
         }
         prefix.back() = static_cast<char>(static_cast<unsigned char>(prefix.back()) + 1);
         return prefix;
@@ -521,7 +610,7 @@ private:
 
     template <typename Fn>
     std::expected<void, std::string> run_transaction(Fn&& fn) const {
-        auto& rt = FoundationDBRuntime::instance();
+        auto& rt = *runtime_;
         FoundationDBRuntime::FDBTransaction* tr = nullptr;
         if (const auto err = rt.database_create_transaction(db_, &tr); err != 0 || !tr) {
             return std::unexpected<std::string>(
@@ -534,15 +623,19 @@ private:
             ~TrGuard() { if (tr) rt.transaction_destroy(tr); }
         } guard{rt, tr};
 
-        if (timeout_ms_ > 0) {
-            (void)rt.transaction_set_option(
-                tr,
-                FoundationDBRuntime::FDB_TR_OPTION_TIMEOUT,
-                reinterpret_cast<const std::uint8_t*>(&timeout_ms_),
-                static_cast<int>(sizeof(timeout_ms_)));
-        }
-
         while (true) {
+            if (timeout_ms_ > 0) {
+                const auto opt_err = rt.transaction_set_option(
+                    tr,
+                    FoundationDBRuntime::FDB_TR_OPTION_TIMEOUT,
+                    reinterpret_cast<const std::uint8_t*>(&timeout_ms_),
+                    static_cast<int>(sizeof(timeout_ms_)));
+                if (opt_err != 0) {
+                    return std::unexpected<std::string>(
+                        "Could not set FoundationDB transaction timeout: " + rt.error_string(opt_err));
+                }
+            }
+
             const FoundationDBRuntime::fdb_error_t err = fn(rt, tr);
             if (err == 0) return {};
 
@@ -611,19 +704,34 @@ private:
     }
 
     httpresponse handle_range_read(std::string_view query) const {
-        const std::string user_prefix = detail::query_param(query, "prefix");
-        const std::string limit_str = detail::query_param(query, "limit");
+        auto user_prefix_res = detail::query_param(query, "prefix");
+        if (!user_prefix_res) {
+            return detail::json_error(400, "Bad Request", user_prefix_res.error());
+        }
+        auto limit_res = detail::query_param(query, "limit");
+        if (!limit_res) {
+            return detail::json_error(400, "Bad Request", limit_res.error());
+        }
+        const std::string& user_prefix = *user_prefix_res;
+        const std::string& limit_str = *limit_res;
         int limit = 100;
         if (!limit_str.empty()) {
-            try {
-                limit = std::clamp(std::stoi(limit_str), 1, 1000);
-            } catch (...) {
+            int parsed = 0;
+            const char* begin = limit_str.data();
+            const char* end = limit_str.data() + limit_str.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec != std::errc{} || ptr != end || parsed < 1) {
                 return detail::json_error(400, "Bad Request", "Invalid limit parameter");
             }
+            limit = std::min(parsed, 1000);
         }
 
         const std::string begin_key = key_prefix_ + user_prefix;
-        const std::string end_key = strinc(begin_key);
+        const auto end_key_opt = strinc(begin_key);
+        if (!end_key_opt) {
+            return detail::json_error(400, "Bad Request", "Invalid range prefix");
+        }
+        const std::string& end_key = *end_key_opt;
 
         std::vector<std::pair<std::string, std::string>> items;
         bool more = false;
