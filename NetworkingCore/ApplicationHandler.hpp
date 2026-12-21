@@ -478,6 +478,76 @@ private:
         return oss.str();
     }
 
+    static std::optional<std::time_t> parse_http_date(std::string_view value) noexcept {
+        // IMF-fixdate (RFC 9110): "Sun, 06 Nov 1994 08:49:37 GMT"
+        if (value.size() != 29) return std::nullopt;
+        if (value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' ||
+            value[16] != ' ' || value[19] != ':' || value[22] != ':' ||
+            value.substr(25) != " GMT") {
+            return std::nullopt;
+        }
+
+        static constexpr std::array<std::string_view, 7> days = {
+            "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+        };
+        const std::string_view dow = value.substr(0, 3);
+        bool valid_dow = false;
+        for (const auto d : days) {
+            if (d == dow) {
+                valid_dow = true;
+                break;
+            }
+        }
+        if (!valid_dow) return std::nullopt;
+
+        static constexpr std::array<std::string_view, 12> months = {
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        };
+        const std::string_view mon_str = value.substr(8, 3);
+        int month = 0;
+        for (int i = 0; i < 12; ++i) {
+            if (months[static_cast<std::size_t>(i)] == mon_str) {
+                month = i + 1;
+                break;
+            }
+        }
+        if (month == 0) return std::nullopt;
+
+        auto parse_digits = [](std::string_view s) noexcept -> std::optional<int> {
+            int out = 0;
+            for (const char ch : s) {
+                if (ch < '0' || ch > '9') return std::nullopt;
+                out = out * 10 + (ch - '0');
+            }
+            return out;
+        };
+
+        const auto day = parse_digits(value.substr(5, 2));
+        const auto year = parse_digits(value.substr(12, 4));
+        const auto hour = parse_digits(value.substr(17, 2));
+        const auto minute = parse_digits(value.substr(20, 2));
+        const auto second = parse_digits(value.substr(23, 2));
+        if (!day || !year || !hour || !minute || !second) return std::nullopt;
+        if (*year < 1970 || *day < 1 || *day > 31 ||
+            *hour > 23 || *minute > 59 || *second > 60) {
+            return std::nullopt;
+        }
+
+        const std::int64_t y = static_cast<std::int64_t>(*year) - (month <= 2 ? 1 : 0);
+        const std::int64_t era = (y >= 0 ? y : y - 399) / 400;
+        const std::int64_t yoe = y - era * 400;
+        const std::int64_t doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + *day - 1;
+        const std::int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        const std::int64_t epoch_days = era * 146097 + doe - 719468;
+        const std::int64_t total_seconds =
+            epoch_days * 86400 +
+            static_cast<std::int64_t>(*hour) * 3600 +
+            static_cast<std::int64_t>(*minute) * 60 +
+            static_cast<std::int64_t>(*second);
+        return static_cast<std::time_t>(total_seconds);
+    }
+
     static bool etag_matches(std::string_view if_none_match, std::string_view current_etag) {
         std::size_t pos = 0;
         while (pos <= if_none_match.size()) {
@@ -928,12 +998,8 @@ public:
             } else if (const auto ims = request.headers.find("if-modified-since");
                        ims != request.headers.end()) {
                 const std::string trimmed_ims = string_utils::trim_ows(ims->second);
-                std::tm parsed_tm{};
-                const char* end_ptr = ::strptime(
-                    trimmed_ims.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &parsed_tm);
-                if (end_ptr != nullptr && *end_ptr == '\0') {
-                    const std::time_t ims_time = ::timegm(&parsed_tm);
-                    not_modified = (meta_stat.st_mtime <= ims_time);
+                if (const auto ims_time = parse_http_date(trimmed_ims)) {
+                    not_modified = (meta_stat.st_mtime <= *ims_time);
                 } else {
                     not_modified = (trimmed_ims == last_modified);
                 }
